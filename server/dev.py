@@ -1,4 +1,4 @@
-"""Lokální test bez hostitelské aplikace: LECTERN_NOAUTH=1 LECTERN_DIR=/tmp/lectern-dev python dev.py [port]"""
+"""Local test without the host app: LECTERN_NOAUTH=1 LECTERN_DIR=/tmp/lectern-dev python dev.py [port]"""
 import pathlib
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,8 +11,8 @@ class H(BaseHTTPRequestHandler):
         if not lectern_app.handle(self, m):
             self.send_response(302); self.send_header("Location", "/lectern/"); self.end_headers()
     def do_GET(self):
-        if self.path == "/_test/speech.wav":  # jen pro lokální test: řeč místo mikrofonu
-            data = (pathlib.Path(__file__).resolve().parent.parent / "testdata" / "sal.wav").read_bytes()
+        if self.path == "/_test/speech.wav":  # local testing only: speech instead of a microphone
+            data = (pathlib.Path(__file__).resolve().parent.parent / "testdata" / "hall.wav").read_bytes()
             self.send_response(200); self.send_header("Content-Type", "audio/wav"); self.send_header("Content-Length", str(len(data))); self.end_headers()
             return self.wfile.write(data)
         self._go("GET")

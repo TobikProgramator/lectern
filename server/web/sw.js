@@ -1,5 +1,5 @@
-// Offline jen pro obal aplikace; data (api/) vždy ze sítě.
-const CACHE = "lectern-v9";
+// Offline support for the app shell only; data (api/) always comes from the network.
+const CACHE = "lectern-v10";
 const SHELL = ["/lectern/", "/lectern/app.css", "/lectern/app.js", "/lectern/particles.js", "/lectern/manifest.webmanifest", "/lectern/icon-192.png", "/lectern/icon-180.png", "/lectern/icon-512.png", "/lectern/icon-maskable.png"];
 self.addEventListener("install", (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener("activate", (e) => {
@@ -9,10 +9,10 @@ self.addEventListener("activate", (e) => {
 const SHELL_SET = new Set(SHELL);
 self.addEventListener("fetch", (e) => {
   const u = new URL(e.request.url);
-  // jen obal aplikace z pevného seznamu; nic jiného (ani API, ani cokoli, co se přidá později) se nikdy neukládá
+  // only the app shell from a fixed list; nothing else (not the API, not anything added later) is ever cached
   if (e.request.method !== "GET" || u.origin !== location.origin || !SHELL_SET.has(u.pathname)) return;
   const key = new Request(u.origin + u.pathname);
-  // síť napřed (ať se nová verze projeví hned), při výpadku z mezipaměti
+  // network first (so a new version shows up at once), cache when offline
   e.respondWith(fetch(e.request).then((r) => {
     if (r.ok) { const c = r.clone(); caches.open(CACHE).then((cc) => cc.put(key, c)); }
     return r;

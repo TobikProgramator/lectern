@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="cs">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -9,7 +9,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Lectern">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="description" content="Nahraj přednášku, nech ji přepsat a udělej si z ní poznámky.">
+<meta name="description" content="Record a lecture, get a transcript, turn it into notes.">
 <link rel="manifest" href="/lectern/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/lectern/icon-180.png">
 <link rel="icon" href="/lectern/icon-192.png">
@@ -18,8 +18,8 @@
 </head>
 <body>
 <canvas id="fx" aria-hidden="true"></canvas>
-<main id="app"><p class="empty">Načítám…</p></main>
-<a id="recpill" href="#/" hidden aria-label="Zpět k nahrávání"><span class="beacon"></span><span>00:00</span></a>
+<main id="app"><p class="empty">Loading…</p></main>
+<a id="recpill" href="#/" hidden aria-label="Back to the recording"><span class="beacon"></span><span>00:00</span></a>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="/lectern/particles.js" defer></script>
 <script src="/lectern/app.js" defer></script>

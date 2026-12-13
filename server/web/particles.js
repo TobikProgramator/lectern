@@ -1,6 +1,6 @@
 "use strict";
-// Jemné částice za obsahem. Pomalu plují; dotek je rozvlní, tažení je shromáždí, rychlý švih rozprchne.
-// Při nahrávání se tiše drží kolem tlačítka a dýchají s hlasitostí. Nikdy nejsou nad textem (canvas je pod obsahem).
+// Subtle particles behind the content. They drift slowly; a tap ripples them, a drag gathers them, a fast swipe scatters them.
+// While recording they orbit the button and breathe with the volume. They are never above text (the canvas sits below the content).
 window.FX = (() => {
   const c = document.getElementById("fx");
   const ctx = c.getContext("2d");
@@ -8,7 +8,7 @@ window.FX = (() => {
   const BASE = [170, 182, 210], KEY = [143, 163, 255], REC = [255, 96, 84];
   let W = 0, H = 0, ps = [], ripples = [], ptr = null, raf = 0, last = 0;
   let dim = 1, dimTo = 1, level = 0, focusEl = null, recording = false;
-  // tiché zóny: nad textem a ovládáním částice skoro zmizí, ať nikdy nic nezakrývají
+  // quiet zones: over text and controls particles nearly vanish, so they never cover anything
   let zones = [], zonesAt = 0;
   const QUIET = "main p, main h1, main h2, main h3, main li, main a, main button, main input, main textarea, main time, #recpill";
   function updateZones(now) {
@@ -45,20 +45,20 @@ window.FX = (() => {
     let fx = 0, fy = 0;
     if (focusEl) { const b = focusEl.getBoundingClientRect(); fx = b.left + b.width / 2; fy = b.top + b.height / 2; }
     for (const p of ps) {
-      // tichý tok
+      // quiet flow
       p.vx += Math.cos(p.ph + t * 3 + p.y * 0.003) * 0.006 * p.sp * k;
       p.vy += (Math.sin(p.ph + t * 2 + p.x * 0.003) * 0.006 - 0.0025) * p.sp * k;
-      // prst drží → částice se sbíhají a lehce krouží
+      // finger held: particles converge and swirl slightly
       if (ptr && ptr.down) {
         const dx = ptr.x - p.x, dy = ptr.y - p.y, d = Math.hypot(dx, dy) || 1;
         if (d < 170) { const f = 0.045 * (1 - d / 170) * k; p.vx += (dx / d) * f - (dy / d) * f * 0.35; p.vy += (dy / d) * f + (dx / d) * f * 0.35; }
       }
-      // vlny po klepnutí
+      // ripples after a tap
       for (const r of ripples) {
         const dx = p.x - r.x, dy = p.y - r.y, d = Math.hypot(dx, dy) || 1, off = Math.abs(d - r.rad);
         if (off < 22) { const f = r.str * (1 - off / 22) * 0.5 * k; p.vx += (dx / d) * f; p.vy += (dy / d) * f; }
       }
-      // nahrávání: jemná oběžná dráha kolem tlačítka, s hlasitostí se nadechne
+      // recording: a gentle orbit around the button that swells with the volume
       if (focusEl) {
         const dx = fx - p.x, dy = fy - p.y, d = Math.hypot(dx, dy) || 1, want = 120 + level * 70;
         if (d < 320) { const f = (d - want) * 0.00018 * k; p.vx += (dx / d) * f - (dy / d) * 0.004 * k; p.vy += (dy / d) * f + (dx / d) * 0.004 * k; }
@@ -77,7 +77,7 @@ window.FX = (() => {
   function draw() {
     ctx.clearRect(0, 0, W, H);
     const boost = 1 + level * 0.9;
-    // jemné spojnice mezi blízkými částicemi a k prstu: sítí se tam, kde se hýbeš
+    // faint links between nearby particles and to the finger: a web forms where you move
     ctx.lineWidth = 1;
     for (let i = 0; i < ps.length; i++) {
       const a = ps[i];
@@ -117,7 +117,7 @@ window.FX = (() => {
   function play() { if (!raf && !still.matches && !document.hidden) { last = 0; raf = requestAnimationFrame(loop); } }
   function pause() { cancelAnimationFrame(raf); raf = 0; }
 
-  // dotek: sledujeme jen pasivně, posouvání stránky ani klepnutí na tlačítka neblokujeme
+  // touch: observed passively, scrolling and button taps are never blocked
   addEventListener("pointerdown", (e) => { ptr = { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), down: true, vx: 0, vy: 0, lt: performance.now() }; }, { passive: true });
   addEventListener("pointermove", (e) => {
     if (!ptr) return;
@@ -129,7 +129,7 @@ window.FX = (() => {
     if (!ptr) return;
     const moved = Math.hypot(ptr.x - ptr.sx, ptr.y - ptr.sy), speed = Math.hypot(ptr.vx, ptr.vy);
     if (!cancel && moved < 12 && performance.now() - ptr.t < 450) ripples.push({ x: ptr.x, y: ptr.y, rad: 4, str: 1 });
-    else if (speed > 0.6) { // švih: částice v cestě se rozprchnou po směru pohybu
+    else if (speed > 0.6) { // swipe: particles in the way scatter along the direction of movement
       for (const p of ps) {
         const d = Math.hypot(p.x - ptr.x, p.y - ptr.y);
         if (d < 180) { const f = (1 - d / 180) * Math.min(4, speed * 2.2); p.vx += ptr.vx / speed * f + (Math.random() - 0.5) * f; p.vy += ptr.vy / speed * f + (Math.random() - 0.5) * f; }

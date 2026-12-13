@@ -1,5 +1,5 @@
 [project]
-name = "prednaska"
+name = "lectern"
 version = "0.1.0"
 license = "MIT"
 description = "Lectern: record or upload lectures, transcribe them with Whisper on your Mac, turn them into notes"
@@ -17,8 +17,7 @@ dependencies = [
 ]
 
 [project.scripts]
-lectern = "prednaska.cli:main"
-prednaska = "prednaska.cli:main"
+lectern = "lectern.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]

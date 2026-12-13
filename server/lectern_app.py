@@ -1,7 +1,11 @@
-"""Lectern (/lectern): PWA + fronta nahrávek k přepisu. Modul pro malý http.server na vždy zapnutém stroji (přes Tailscale HTTPS).
-Telefon nahrává zvuk po částech (přerušené spojení nevadí), Mac (`lectern worker`) si úlohy bere, přepíše je
-Whisperem a pošle výsledek zpět. Přístup: jen požadavky z Tailscale od majitele (hlavička Tailscale-User-Login,
-kterou přidává `tailscale serve`, a jen z loopbacku). Bez hesel a tokenů. Data: ~/lectern/<id>/ (meta.json, audio.*, prepis.md)."""
+"""Lectern (/lectern): PWA plus a queue of recordings waiting to be transcribed.
+
+A module for a small http.server on an always-on machine, reached over Tailscale HTTPS. The phone uploads audio in
+chunks (a dropped connection is fine), the Mac (`lectern worker`) takes the jobs, transcribes them with Whisper and
+posts the result back.
+
+Access: only requests from loopback that carry the owner's Tailscale identity (header Tailscale-User-Login, added
+by `tailscale serve`). No passwords or tokens. Data: ~/lectern/<id>/ (meta.json, audio.*, transcript.md, ...)."""
 import json
 import mimetypes
 import os
@@ -15,26 +19,27 @@ from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
 BASE = Path(os.environ.get("LECTERN_DIR") or Path.home() / "lectern")
-WEB = HERE / "lectern" if (HERE / "lectern").is_dir() else HERE / "web"  # na serveru lectern/, v repozitáři web/
-MAX_FILE = 2 * 1024 ** 3          # jedna nahrávka nejvýš 2 GB
-MAX_JOBS = 500                   # nejvýš tolik uložených přednášek
-MAX_CHUNK = 16 * 1024 ** 2        # jedna část nahrávání nejvýš 16 MB
-MIN_FREE = 3 * 1024 ** 3          # na disku musí zůstat aspoň 3 GB
-LEASE_S = 6 * 3600                # Mac má na přepis 6 h, pak se úloha vrátí do fronty
-STALE_UPLOAD_S = 3 * 86400        # nedokončené nahrávání se po 3 dnech smaže
+WEB = HERE / "lectern" if (HERE / "lectern").is_dir() else HERE / "web"  # installed as lectern/, in the repo as web/
+MAX_FILE = 2 * 1024 ** 3          # one recording: 2 GB at most
+MAX_JOBS = 500                    # stored lectures: at most this many
+MAX_CHUNK = 16 * 1024 ** 2        # one upload chunk: 16 MB at most
+MIN_FREE = 3 * 1024 ** 3          # keep at least 3 GB of disk free
+LEASE_S = 6 * 3600                # the Mac has 6 h for a job, then it goes back to the queue
+STALE_UPLOAD_S = 3 * 86400        # an unfinished upload is deleted after 3 days
+SOCKET_TIMEOUT = 120              # a stuck connection (lost signal) must not hold a thread for hours
 EXT = {"m4a", "mp3", "mp4", "m4v", "mov", "wav", "aac", "ogg", "oga", "opus", "webm", "caf", "flac", "3gp", "amr"}
 ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
 LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+SOURCES = ("room", "call")
 CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; "
        "manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 _LOCK = threading.RLock()
-_CLAIM = threading.Lock()         # jen jeden Mac naráz si vybírá úlohu
-SOCKET_TIMEOUT = 120              # zaseknuté spojení (výpadek signálu) nesmí držet vlákno hodiny
-_WAKE = threading.Condition()     # probudí čekající Mac, jakmile je co přepisovat
+_CLAIM = threading.Lock()         # only one worker at a time picks a job
+_WAKE = threading.Condition()     # wakes a waiting worker as soon as there is something to transcribe
 _JOBLOCKS: dict[str, threading.Lock] = {}
 
 
-# ---------- přístup ----------
+# ---------- access ----------
 def _owner() -> str:
     if os.environ.get("LECTERN_OWNER"):
         return os.environ["LECTERN_OWNER"]
@@ -45,9 +50,9 @@ def _owner() -> str:
 
 
 def _authorized(h) -> bool:
-    if h.client_address[0] not in LOOPBACK:  # identitu smí potvrdit jen lokální proxy (tailscale serve), ne cizí spojení
+    if h.client_address[0] not in LOOPBACK:  # only the local proxy (tailscale serve) may vouch for an identity
         return False
-    if os.environ.get("LECTERN_NOAUTH") == "1":  # jen vývoj: loopback + Host z loopbacku + žádná stopa po proxy
+    if os.environ.get("LECTERN_NOAUTH") == "1":  # development only: loopback + loopback Host + no proxy headers
         host = (urlsplit("//" + (h.headers.get("Host") or "")).hostname or "").lower()
         if host in ("127.0.0.1", "localhost", "::1") and not h.headers.get("Tailscale-User-Login") \
                 and not h.headers.get("X-Forwarded-For"):
@@ -56,7 +61,7 @@ def _authorized(h) -> bool:
     return bool(owner) and h.headers.get("Tailscale-User-Login", "").lower() == owner.lower()
 
 
-# ---------- úložiště ----------
+# ---------- storage ----------
 def _dir(i: str) -> Path:
     return BASE / i
 
@@ -69,7 +74,7 @@ def _load(i: str) -> dict | None:
 
 
 def _atomic(path: Path, data: bytes) -> None:
-    """Zápis přes unikátní dočasný soubor a os.replace: čtenář nikdy neuvidí půlku souboru a souběžné zápisy se nepřepisují."""
+    """Write via a unique temp file and os.replace: readers never see half a file, concurrent writes don't collide."""
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         tmp.write_bytes(data)
@@ -90,7 +95,7 @@ def _ensure_base() -> None:
 def _need_space(n: int) -> None:
     _ensure_base()
     if shutil.disk_usage(BASE).free < n + MIN_FREE // 3:
-        raise Http(507, "Na serveru není dost místa.")
+        raise Http(507, "Not enough disk space on the server.")
 
 
 def _save(m: dict, create: bool = False) -> None:
@@ -98,9 +103,9 @@ def _save(m: dict, create: bool = False) -> None:
     if create:
         _ensure_base()
         d.mkdir(mode=0o700, exist_ok=True)
-    elif not d.is_dir():  # úloha mezitím byla smazána: nevytvářej ji znovu
-        raise Http(404, "Úloha neexistuje.")
-    m["upraveno"] = int(time.time())
+    elif not d.is_dir():  # the job was deleted in the meantime: don't recreate it
+        raise Http(404, "No such job.")
+    m["updated"] = int(time.time())
     _atomic(d / "meta.json", json.dumps(m, ensure_ascii=False).encode("utf-8"))
 
 
@@ -108,7 +113,7 @@ def _all() -> list[dict]:
     if not BASE.exists():
         return []
     out = [m for p in BASE.iterdir() if ID_RE.match(p.name) and (m := _load(p.name))]
-    return sorted(out, key=lambda m: m["vytvoreno"], reverse=True)
+    return sorted(out, key=lambda m: m["created"], reverse=True)
 
 
 def _audio(m: dict) -> Path:
@@ -116,10 +121,10 @@ def _audio(m: dict) -> Path:
 
 
 def _public(m: dict) -> dict:
-    keep = ("id", "nazev", "predmet", "datum", "zdroj", "soubor", "velikost", "prijato", "stav", "faze", "faze_text",
-            "chyba", "vytvoreno", "upraveno", "start_at", "hotovo_at", "delka_s", "cas_s", "model", "audio_smazano", "live")
-    return {k: m.get(k) for k in keep} | {"ma_vysledek": (_dir(m["id"]) / "prepis.md").exists(),
-                                             "ma_poznamky": (_dir(m["id"]) / "poznamky.md").exists()}
+    keep = ("id", "title", "subject", "date", "source", "filename", "size", "received", "status", "phase", "phase_text",
+            "error", "created", "updated", "started_at", "done_at", "duration_s", "took_s", "model", "audio_deleted", "live")
+    return {k: m.get(k) for k in keep} | {"has_result": (_dir(m["id"]) / "transcript.md").exists(),
+                                          "has_notes": (_dir(m["id"]) / "notes.md").exists()}
 
 
 def _worker_seen(touch: bool = False) -> int:
@@ -136,10 +141,10 @@ def _worker_seen(touch: bool = False) -> int:
 def _cleanup() -> None:
     now = time.time()
     for m in _all():
-        if m["stav"] == "nahrava" and now - m.get("upraveno", m["vytvoreno"]) > STALE_UPLOAD_S:
-            with _joblock(m["id"]):  # znovu ověřit pod zámkem: upload mohl mezitím navázat
+        if m["status"] == "uploading" and now - m.get("updated", m["created"]) > STALE_UPLOAD_S:
+            with _joblock(m["id"]):  # re-check under the lock: the upload may have resumed meanwhile
                 cur = _load(m["id"])
-                if cur and cur["stav"] == "nahrava" and now - cur.get("upraveno", cur["vytvoreno"]) > STALE_UPLOAD_S:
+                if cur and cur["status"] == "uploading" and now - cur.get("updated", cur["created"]) > STALE_UPLOAD_S:
                     shutil.rmtree(_dir(m["id"]), ignore_errors=True)
             with _LOCK:
                 _JOBLOCKS.pop(m["id"], None)
@@ -148,7 +153,7 @@ def _cleanup() -> None:
 def _joblock(i: str) -> threading.Lock:
     with _LOCK:
         if i not in _JOBLOCKS and not _dir(i).is_dir():
-            return threading.Lock()  # neexistující úloha: jednorázový zámek, ať se slovník nezaplevelí cizími ID
+            return threading.Lock()  # no such job: a throwaway lock, so foreign IDs can't pile up in the dict
         return _JOBLOCKS.setdefault(i, threading.Lock())
 
 
@@ -160,7 +165,7 @@ def _delete(i: str) -> None:
 
 
 def _num(v, default: float = 0.0) -> float:
-    """Konečné číslo z cizího vstupu (NaN a Infinity by rozbily JSON v prohlížeči)."""
+    """A finite number from untrusted input (NaN and Infinity would break JSON in the browser)."""
     try:
         x = float(v)
     except (TypeError, ValueError):
@@ -168,7 +173,11 @@ def _num(v, default: float = 0.0) -> float:
     return x if x == x and x not in (float("inf"), float("-inf")) else default
 
 
-# ---------- HTTP pomocníci ----------
+def _clean_subject(v) -> str:
+    return re.sub(r"[^\w .\-/]", "", str(v or ""), flags=re.UNICODE).strip()[:40]
+
+
+# ---------- HTTP helpers ----------
 class Http(Exception):
     def __init__(self, code: int, msg: str, **extra):
         super().__init__(msg)
@@ -201,43 +210,43 @@ def _content_length(h, default: int) -> int:
     try:
         return int(h.headers.get("Content-Length") or default)
     except ValueError:
-        raise Http(400, "Neplatná hlavička Content-Length.")
+        raise Http(400, "Invalid Content-Length header.")
 
 
 def _json_body(h, limit: int = 1 << 20) -> dict:
     n = _content_length(h, 0)
     if n < 0 or n > limit:
-        raise Http(413, "Příliš velký požadavek.")
+        raise Http(413, "Request too large.")
     try:
         obj = json.loads(h.rfile.read(n) or b"{}")
     except ValueError:
-        raise Http(400, "Neplatný JSON.")
+        raise Http(400, "Invalid JSON.")
     if not isinstance(obj, dict):
-        raise Http(400, "Očekávám JSON objekt.")
+        raise Http(400, "Expected a JSON object.")
     return obj
 
 
 def _raw_body(h, limit: int) -> bytes:
     n = _content_length(h, -1)
     if n < 0:
-        raise Http(411, "Chybí Content-Length.")
+        raise Http(411, "Content-Length required.")
     if n > limit:
-        raise Http(413, "Příliš velká část.")
+        raise Http(413, "Chunk too large.")
     buf = bytearray()
     while len(buf) < n:
         b = h.rfile.read(min(1 << 16, n - len(buf)))
         if not b:
-            raise Http(400, "Spojení se přerušilo.")
+            raise Http(400, "Connection interrupted.")
         buf += b
     return bytes(buf)
 
 
-# ---------- statické soubory PWA ----------
+# ---------- static PWA files ----------
 def _static(h, path: str) -> bool:
     rel = path[len("/lectern"):].lstrip("/") or "index.html"
     allowed = {p.name for p in WEB.iterdir() if p.is_file() and not p.name.startswith(".")} if WEB.exists() else set()
     if rel not in allowed:
-        return _send(h, 404, {"error": "nenalezeno"})
+        return _send(h, 404, {"error": "not found"})
     ctype = {"webmanifest": "application/manifest+json", "js": "text/javascript; charset=utf-8",
              "css": "text/css; charset=utf-8", "html": "text/html; charset=utf-8"}.get(
         rel.rsplit(".", 1)[-1], mimetypes.guess_type(rel)[0] or "application/octet-stream")
@@ -252,7 +261,7 @@ def _static(h, path: str) -> bool:
 def _stream_audio(h, m: dict) -> bool:
     f = _audio(m)
     if not f.exists():
-        raise Http(410, "Nahrávka už byla smazána.")
+        raise Http(410, "The recording has already been deleted.")
     size = f.stat().st_size
     start = 0
     rng = re.fullmatch(r"bytes=(\d{1,15})-", h.headers.get("Range", ""))
@@ -269,46 +278,46 @@ def _stream_audio(h, m: dict) -> bool:
     h.end_headers()
     with open(f, "rb") as fh:
         fh.seek(start)
-        left = size - start  # soubor může mezitím růst (živá nahrávka), pošli přesně tolik, kolik jsme slíbili
+        left = size - start  # the file may still grow (live recording): send exactly what we promised
         while left > 0 and (chunk := fh.read(min(1 << 20, left))):
             h.wfile.write(chunk)
             left -= len(chunk)
     return True
 
 
-# ---------- akce ----------
+# ---------- actions ----------
 def _create(b: dict) -> dict:
-    soubor = os.path.basename(str(b.get("soubor") or "nahravka"))[:120]
-    ext = soubor.rsplit(".", 1)[-1].lower() if "." in soubor else ""
+    filename = os.path.basename(str(b.get("filename") or "recording"))[:120]
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in EXT:
-        raise Http(400, f"Nepodporovaný typ souboru .{ext or '?'} (podporuji {', '.join(sorted(EXT))}).")
+        raise Http(400, f"Unsupported file type .{ext or '?'} (supported: {', '.join(sorted(EXT))}).")
     try:
-        velikost = int(b.get("velikost") or 0)
+        size = int(b.get("size") or 0)
     except (TypeError, ValueError):
-        velikost = 0
+        size = 0
     live = bool(b.get("live"))
-    if not (0 <= velikost if live else 0 < velikost) or velikost > MAX_FILE:
-        raise Http(413, "Soubor je prázdný nebo větší než 2 GB.")
-    datum = str(b.get("datum") or "")
+    if not (0 <= size if live else 0 < size) or size > MAX_FILE:
+        raise Http(413, "The file is empty or larger than 2 GB.")
+    date = str(b.get("date") or "")
     fp = str(b.get("fingerprint") or "")[:300]
     with _LOCK:
-        for m in _all():  # stejný soubor se nahrává znovu → pokračuj tam, kde se přestalo
-            if fp and m.get("fingerprint") == fp and m["stav"] == "nahrava":
+        for m in _all():  # the same file uploaded again: resume where it stopped
+            if fp and m.get("fingerprint") == fp and m["status"] == "uploading":
                 return m
-            if fp and m.get("fingerprint") == fp and m.get("live") and m["stav"] in ("ceka", "prepisuje"):
-                return m  # živá nahrávka, která už se dokončila: nic dalšího nenahrávej
+            if fp and m.get("fingerprint") == fp and m.get("live") and m["status"] in ("queued", "transcribing"):
+                return m  # a live recording that already finished: don't upload anything again
         _ensure_base()
         if len(_all()) >= MAX_JOBS:
-            raise Http(429, "Je tu příliš mnoho přednášek. Smaž ty staré.")
-        if shutil.disk_usage(BASE).free < velikost + MIN_FREE:
-            raise Http(507, "Na serveru není dost místa.")
+            raise Http(429, "Too many lectures stored. Delete some old ones.")
+        if shutil.disk_usage(BASE).free < size + MIN_FREE:
+            raise Http(507, "Not enough disk space on the server.")
         m = {
-            "id": uuid.uuid4().hex, "nazev": str(b.get("nazev") or "").strip()[:80],
-            "predmet": re.sub(r"[^\w .\-/]", "", str(b.get("predmet") or ""), flags=re.UNICODE).strip()[:40],
-            "datum": datum if re.fullmatch(r"\d{4}-\d{2}-\d{2}", datum) else time.strftime("%Y-%m-%d"),
-            "zdroj": b.get("zdroj") if b.get("zdroj") in ("sal", "teams") else "sal",
-            "soubor": soubor, "ext": ext, "velikost": velikost, "prijato": 0, "fingerprint": fp, "live": live,
-            "stav": "nahrava", "faze": "", "faze_text": "", "chyba": "", "vytvoreno": int(time.time()),
+            "id": uuid.uuid4().hex, "title": str(b.get("title") or "").strip()[:80],
+            "subject": _clean_subject(b.get("subject")),
+            "date": date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) else time.strftime("%Y-%m-%d"),
+            "source": b.get("source") if b.get("source") in SOURCES else "room",
+            "filename": filename, "ext": ext, "size": size, "received": 0, "fingerprint": fp, "live": live,
+            "status": "uploading", "phase": "", "phase_text": "", "error": "", "created": int(time.time()),
         }
         _save(m, create=True)
         return m
@@ -319,26 +328,26 @@ def _chunk(h, i: str, offset: int) -> dict:
     with _joblock(i):
         m = _load(i)
         if not m:
-            raise Http(404, "Úloha neexistuje.")
-        if m["stav"] != "nahrava":
-            raise Http(409, "Nahrávání už je uzavřené.", prijato=m["prijato"])
-        if offset != m["prijato"]:
-            raise Http(409, "Jiný posun, pokračuj od přijatého místa.", prijato=m["prijato"])
-        if not m.get("live") and m["prijato"] + len(data) > m["velikost"]:
-            raise Http(400, "Víc dat, než bylo ohlášeno.")
-        if m["prijato"] + len(data) > MAX_FILE:
-            raise Http(413, "Nahrávka je větší než 2 GB.")
+            raise Http(404, "No such job.")
+        if m["status"] != "uploading":
+            raise Http(409, "The upload is already closed.", received=m["received"])
+        if offset != m["received"]:
+            raise Http(409, "Wrong offset, continue from the received position.", received=m["received"])
+        if not m.get("live") and m["received"] + len(data) > m["size"]:
+            raise Http(400, "More data than announced.")
+        if m["received"] + len(data) > MAX_FILE:
+            raise Http(413, "The recording is larger than 2 GB.")
         if shutil.disk_usage(BASE).free < len(data) + MIN_FREE:
-            raise Http(507, "Na serveru není dost místa.")
+            raise Http(507, "Not enough disk space on the server.")
         ap = _audio(m)
         with open(ap, "r+b" if ap.exists() else "wb") as fh:
-            fh.seek(m["prijato"])
-            fh.truncate()  # po případném neúspěšném zápisu minule nesmí v souboru zůstat bajty navíc
+            fh.seek(m["received"])
+            fh.truncate()  # after a failed write earlier, no stray bytes may remain in the file
             fh.write(data)
-        m["prijato"] += len(data)
+        m["received"] += len(data)
         _save(m)
     if m.get("live"):
-        _notify()  # Mac může hned udělat další živý průchod
+        _notify()  # the Mac can run the next live pass right away
     return m
 
 
@@ -346,15 +355,15 @@ def _finish(i: str) -> dict:
     with _joblock(i):
         m = _load(i)
         if not m:
-            raise Http(404, "Úloha neexistuje.")
-        if m["stav"] == "nahrava":
+            raise Http(404, "No such job.")
+        if m["status"] == "uploading":
             if m.get("live"):
-                m["velikost"] = m["prijato"]
-                if not m["prijato"]:
-                    raise Http(409, "Nahrávka je prázdná.")
-            if m["prijato"] != m["velikost"] or _audio(m).stat().st_size != m["velikost"]:
-                raise Http(409, "Soubor ještě není celý.", prijato=m["prijato"])
-            m.update(stav="ceka", faze="", faze_text="")
+                m["size"] = m["received"]
+                if not m["received"]:
+                    raise Http(409, "The recording is empty.")
+            if m["received"] != m["size"] or _audio(m).stat().st_size != m["size"]:
+                raise Http(409, "The file is not complete yet.", received=m["received"])
+            m.update(status="queued", phase="", phase_text="")
             _save(m)
             _notify()
         return m
@@ -368,20 +377,20 @@ def _live_read(i: str) -> dict:
     try:
         return json.loads(_live_file(i).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"segmenty": [], "draft": "", "upto": 0, "at": 0}
+        return {"segments": [], "draft": "", "upto": 0, "at": 0}
 
 
 def _claim_live() -> dict | None:
-    """Živá nahrávka, u které od posledního průchodu přibylo zvuku a kterou zrovna nikdo nepřepisuje."""
+    """A recording in progress that gained audio since the last pass and that nobody is transcribing right now."""
     now = int(time.time())
 
     def ok(m):
-        return (m.get("live") and m["stav"] == "nahrava" and m["prijato"] > m.get("live_prijato", 0)
-                and m.get("live_lease", 0) < now and now - m.get("upraveno", 0) < 600)
+        return (m.get("live") and m["status"] == "uploading" and m["received"] > m.get("live_received", 0)
+                and m.get("live_lease", 0) < now and now - m.get("updated", 0) < 600)
 
     with _CLAIM:
-        for c in sorted((m for m in _all() if ok(m)), key=lambda x: x.get("live_prijato", 0)):
-            with _joblock(c["id"]):  # znovu načíst pod zámkem úlohy, ať nepřepíšeme souběžný zápis (chunk, meta…)
+        for c in sorted((m for m in _all() if ok(m)), key=lambda x: x.get("live_received", 0)):
+            with _joblock(c["id"]):  # reload under the job lock so we never overwrite a concurrent write
                 m = _load(c["id"])
                 if not m or not ok(m):
                     continue
@@ -397,7 +406,7 @@ def _notify() -> None:
 
 
 def _claim_wait(seconds: float) -> dict | None:
-    """Dlouhé čekání: Mac drží spojení otevřené a dostane úlohu v okamžiku, kdy je nahrávání dokončeno."""
+    """Long poll: the worker keeps the connection open and gets a job the moment an upload completes."""
     end = time.time() + max(0.0, min(seconds, 30.0))
     while True:
         m = _claim()
@@ -416,16 +425,17 @@ def _claim() -> dict | None:
     now = int(time.time())
 
     def ok(m):
-        return m["stav"] == "ceka" or (m["stav"] == "prepisuje" and m.get("lease_do", 0) < now)
+        return m["status"] == "queued" or (m["status"] == "transcribing" and m.get("lease_until", 0) < now)
 
     with _CLAIM:
         _worker_seen(touch=True)
-        for c in sorted((m for m in _all() if ok(m)), key=lambda x: x["vytvoreno"]):
+        for c in sorted((m for m in _all() if ok(m)), key=lambda x: x["created"]):
             with _joblock(c["id"]):
                 m = _load(c["id"])
                 if not m or not ok(m):
                     continue
-                m.update(stav="prepisuje", lease_do=now + LEASE_S, faze="stahuje", faze_text="", start_at=now, chyba="")
+                m.update(status="transcribing", lease_until=now + LEASE_S, phase="downloading", phase_text="",
+                         started_at=now, error="")
                 _save(m)
                 return m
     return None
@@ -434,7 +444,7 @@ def _claim() -> dict | None:
 def _route(h, method: str, rest: str, q: dict) -> bool:
     def one(i):
         if not ID_RE.match(i) or not (m := _load(i)):
-            raise Http(404, "Úloha neexistuje.")
+            raise Http(404, "No such job.")
         return m
 
     if rest == "jobs" and method == "GET":
@@ -454,23 +464,23 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
         try:
             offset = int((q.get("offset") or ["-1"])[0])
         except ValueError:
-            raise Http(400, "Neplatný offset.")
+            raise Http(400, "Invalid offset.")
         return _send(h, 200, _public(_chunk(h, mm.group(1), offset)))
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/finish", rest)) and method == "POST":
         return _send(h, 200, _public(_finish(mm.group(1))))
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/retry", rest)) and method == "POST":
         with _joblock(mm.group(1)):
             m = one(mm.group(1))
-            if m["stav"] != "chyba" or not _audio(m).exists():
-                raise Http(409, "Zopakovat jde jen chybu, u které ještě je nahrávka.")
-            m.update(stav="ceka", chyba="", faze="", faze_text="")
+            if m["status"] != "error" or not _audio(m).exists():
+                raise Http(409, "Only a failed job whose recording still exists can be retried.")
+            m.update(status="queued", error="", phase="", phase_text="")
             _save(m)
         _notify()
         return _send(h, 200, _public(m))
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/result", rest)) and method == "GET":
-        f = _dir(one(mm.group(1))["id"]) / "prepis.md"
+        f = _dir(one(mm.group(1))["id"]) / "transcript.md"
         if not f.exists():
-            raise Http(404, "Přepis ještě není hotový.")
+            raise Http(404, "The transcript is not ready yet.")
         return _send(h, 200, f.read_bytes(), "text/markdown; charset=utf-8")
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/live", rest)) and method == "GET":
         one(mm.group(1))
@@ -479,42 +489,42 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
             since = max(0, int((q.get("since") or ["0"])[0]))
         except ValueError:
             since = 0
-        return _send(h, 200, {"segmenty": lv["segmenty"][since:], "pocet": len(lv["segmenty"]), "draft": lv["draft"],
+        return _send(h, 200, {"segments": lv["segments"][since:], "count": len(lv["segments"]), "draft": lv["draft"],
                               "upto": lv["upto"], "at": lv["at"], "now": int(time.time()), "worker_seen": _worker_seen()})
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/meta", rest)) and method == "POST":
         b = _json_body(h)
         with _joblock(mm.group(1)):
             m = one(mm.group(1))
-            if "nazev" in b:
-                m["nazev"] = str(b["nazev"]).strip()[:80]
-            if "predmet" in b:
-                m["predmet"] = re.sub(r"[^\w .\-/]", "", str(b["predmet"]), flags=re.UNICODE).strip()[:40]
-            if b.get("zdroj") in ("sal", "teams"):
-                m["zdroj"] = b["zdroj"]
+            if "title" in b:
+                m["title"] = str(b["title"]).strip()[:80]
+            if "subject" in b:
+                m["subject"] = _clean_subject(b["subject"])
+            if b.get("source") in SOURCES:
+                m["source"] = b["source"]
             _save(m)
         return _send(h, 200, _public(m))
     if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/live", rest)) and method == "POST":
         i = mm.group(1)
-        b = _json_body(h, 1 << 20)  # tělo se čte před zámkem: zaseknuté spojení nesmí zablokovat úlohu
+        b = _json_body(h, 1 << 20)  # the body is read before taking the lock: a stuck connection must not block the job
         with _joblock(i):
             m = one(i)
             lv = _live_read(i)
-            segs = b.get("segmenty") if isinstance(b.get("segmenty"), list) else []
-            novy = [{"start": _num(x.get("start")), "text": str(x.get("text", ""))[:2000]}
-                    for x in segs if isinstance(x, dict) and str(x.get("text", "")).strip()]
-            lv["segmenty"] = (lv["segmenty"] + novy)[-5000:]
+            segs = b.get("segments") if isinstance(b.get("segments"), list) else []
+            new = [{"start": _num(x.get("start")), "text": str(x.get("text", ""))[:2000]}
+                   for x in segs if isinstance(x, dict) and str(x.get("text", "")).strip()]
+            lv["segments"] = (lv["segments"] + new)[-5000:]
             lv["draft"] = str(b.get("draft", ""))[:3000]
             lv["upto"] = _num(b.get("upto"), lv["upto"])
             lv["at"] = int(time.time())
             _need_space(1 << 20)
             _atomic(_live_file(i), json.dumps(lv, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-            m["live_prijato"] = int(_num(b.get("prijato"), m.get("live_prijato", 0)))
+            m["live_received"] = int(_num(b.get("received"), m.get("live_received", 0)))
             m["live_lease"] = 0
             _save(m)
         return _send(h, 200, {"ok": True})
     if mm := re.fullmatch(r"jobs/([0-9a-f]{32})/notes", rest):
         i = mm.group(1)
-        f = _dir(one(i)["id"]) / "poznamky.md"
+        f = _dir(one(i)["id"]) / "notes.md"
         if method == "GET":
             return _send(h, 200, f.read_bytes() if f.exists() else b"", "text/markdown; charset=utf-8")
         if method == "PUT":
@@ -522,7 +532,7 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
             try:
                 data.decode("utf-8")
             except UnicodeDecodeError:
-                raise Http(400, "Poznámky musí být text v UTF-8.")
+                raise Http(400, "Notes must be UTF-8 text.")
             _need_space(len(data))
             with _joblock(i):
                 one(i)
@@ -531,7 +541,7 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
                 else:
                     f.unlink(missing_ok=True)
             return _send(h, 200, _public(one(i)))
-    # --- pro Mac (prednaska worker) ---
+    # --- for the Mac (lectern worker) ---
     if rest == "worker/claim" and method == "POST":
         m = _claim_wait(_num((q.get("wait") or ["0"])[0]))
         if m and m.pop("_live", False):
@@ -540,34 +550,35 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
     if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/audio", rest)) and method == "GET":
         return _stream_audio(h, one(mm.group(1)))
     if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/(progress|result|fail)", rest)) and method == "POST":
-        i, akce = mm.groups()
-        b = _json_body(h) if akce in ("progress", "fail") else {}
-        md = _raw_body(h, 8 * 1024 ** 2) if akce == "result" else b""
+        i, action = mm.groups()
+        b = _json_body(h) if action in ("progress", "fail") else {}
+        md = _raw_body(h, 8 * 1024 ** 2) if action == "result" else b""
         if md:
             _need_space(len(md))
         with _joblock(i):
             m = one(i)
-            if m["stav"] != "prepisuje":
-                raise Http(409, "Úloha se právě nepřepisuje.")
-            if akce == "progress":
-                m.update(faze=str(b.get("faze", ""))[:30], faze_text=str(b.get("text", ""))[:200], lease_do=int(time.time()) + LEASE_S)
-            elif akce == "fail":
-                m.update(stav="chyba", chyba=str(b.get("chyba", "neznámá chyba"))[:500], faze="")
+            if m["status"] != "transcribing":
+                raise Http(409, "The job is not being transcribed right now.")
+            if action == "progress":
+                m.update(phase=str(b.get("phase", ""))[:30], phase_text=str(b.get("text", ""))[:200],
+                         lease_until=int(time.time()) + LEASE_S)
+            elif action == "fail":
+                m.update(status="error", error=str(b.get("error", "unknown error"))[:500], phase="")
             else:
-                _atomic(_dir(i) / "prepis.md", md)
-                for k in ("delka_s", "cas_s"):
+                _atomic(_dir(i) / "transcript.md", md)
+                for k in ("duration_s", "took_s"):
                     m[k] = round(_num((q.get(k) or ["0"])[0]), 1)
-                m.update(stav="hotovo", faze="", faze_text="", hotovo_at=int(time.time()), model=(q.get("model") or [""])[0][:60])
-                if (q.get("smazat_zvuk") or ["1"])[0] == "1":
+                m.update(status="done", phase="", phase_text="", done_at=int(time.time()), model=(q.get("model") or [""])[0][:60])
+                if (q.get("delete_audio") or ["1"])[0] == "1":
                     _audio(m).unlink(missing_ok=True)
-                    m["audio_smazano"] = True
+                    m["audio_deleted"] = True
             _save(m)
         return _send(h, 200, _public(m))
-    raise Http(404, "Neznámá adresa.")
+    raise Http(404, "Unknown address.")
 
 
 def handle(h, method: str) -> bool:
-    """Vrátí True, když požadavek patřil /lectern (a byl obsloužen)."""
+    """Returns True if the request belonged to /lectern (and was handled)."""
     split = urlsplit(h.path)
     path = split.path
     if not (path == "/lectern" or path.startswith("/lectern/")):
@@ -578,26 +589,26 @@ def handle(h, method: str) -> bool:
         except (AttributeError, OSError):
             pass
         if not _authorized(h):
-            return _send(h, 403, {"error": "Přístup jen z tvých zařízení v Tailscale."})
+            return _send(h, 403, {"error": "Access is limited to the owner's devices on Tailscale."})
         if path == "/lectern":
             return _send(h, 301, b"", headers={"Location": "/lectern/"})
         if path.startswith("/lectern/api/"):
-            # Ochrana před cizími stránkami otevřenými v telefonu: vlastní hlavičku nejde poslat cross-site
-            # bez CORS preflightu, na který tenhle server nikdy neodpoví. Platí i pro GET (čtení přepisů, audio).
+            # Protection against other web pages open in the phone's browser: a custom header can't be sent
+            # cross-site without a CORS preflight, which this server never answers. This applies to GET as well.
             if h.headers.get("X-Lectern") != "1":
-                return _send(h, 403, {"error": "Chybí hlavička X-Lectern."})
+                return _send(h, 403, {"error": "Missing X-Lectern header."})
             origin = h.headers.get("Origin")
             if origin and urlsplit(origin).netloc.lower() != (h.headers.get("Host") or "").lower():
-                return _send(h, 403, {"error": "Cizí původ požadavku."})
+                return _send(h, 403, {"error": "Foreign origin."})
             if h.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
-                return _send(h, 403, {"error": "Cizí původ požadavku."})
+                return _send(h, 403, {"error": "Foreign origin."})
             return _route(h, method, path[len("/lectern/api/"):].strip("/"), parse_qs(split.query))
         if method in ("GET", "HEAD"):
             return _static(h, path)
-        return _send(h, 405, {"error": "metoda není povolená"})
+        return _send(h, 405, {"error": "method not allowed"})
     except Http as e:
         return _send(h, e.code, {"error": e.msg, **e.extra})
     except (BrokenPipeError, ConnectionResetError, TimeoutError):
         return True
-    except Exception as e:  # nikdy neshoď celý hostitelský server kvůli jedné chybě
-        return _send(h, 500, {"error": f"Chyba serveru: {type(e).__name__}"})
+    except Exception as e:  # never take down the whole host server because of one bad request
+        return _send(h, 500, {"error": f"Server error: {type(e).__name__}"})

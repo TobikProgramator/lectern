@@ -1,25 +1,25 @@
 "use strict";
-// Nahraj (nebo přidej soubor) → Mac přepíše Whisperem → zkopíruj do Gemini → ulož si poznámky.
+// Record (or add a file) -> your Mac transcribes it with Whisper -> copy it into your notes assistant -> keep the notes.
 const API = "/lectern/api";
 const CHUNK = 8 * 1024 * 1024;
 const app = document.getElementById("app");
 const pill = document.getElementById("recpill");
-const STAV = { nahrava: "Odesílá se", ceka: "Čeká na Mac", prepisuje: "Přepisuje se", hotovo: "Hotovo", chyba: "Chyba" };
-const FAZE = { stahuje: "Mac stahuje nahrávku", priprava: "Upravuje zvuk", prepis: "Přepisuje", odesila: "Odesílá přepis" };
-const GEMINI = `Níže je automatický přepis přednášky (Whisper, čeština). Udělej z něj ucelené studijní poznámky:
-- strukturuj je podle témat s nadpisy, ne podle času,
-- vysvětli klíčové pojmy, definice, vzorce a příklady, které přednášející uvádí,
-- u hlavních témat zachovej časové značky [HH:MM:SS], ať se k nim můžu vrátit,
-- na konci shrň nejdůležitější body,
-- přepis obsahuje chyby: nejasná nebo zkomolená místa označ [?] a nic nedoplňuj z vlastních znalostí.
+const STATUS = { uploading: "Uploading", queued: "Waiting for Mac", transcribing: "Transcribing", done: "Done", error: "Error" };
+const PHASE = { downloading: "Mac is downloading the recording", preparing: "Preparing audio", transcribing: "Transcribing", uploading: "Sending the transcript" };
+const NOTES_PROMPT = `Below is an automatic transcript of a lecture (Whisper). Turn it into coherent study notes:
+- structure them by topic with headings, not by time,
+- explain the key terms, definitions, formulas and examples the lecturer gives,
+- keep the timestamps [HH:MM:SS] next to the main topics so I can jump back to them,
+- finish with a summary of the most important points,
+- the transcript contains errors: mark unclear or garbled passages with [?] and do not add anything from your own knowledge.
 
 `;
 
 let timer = null;
-let upload = null;   // běžící odesílání
-let pending = null;  // nahrávka z telefonu čekající na odeslání {file, recId, dur}
+let upload = null;   // upload in progress
+let pending = null;  // a recording from the phone waiting to be sent {file, recId, dur}
 
-// ---------- pomocné ----------
+// ---------- helpers ----------
 function el(tag, attrs = {}, ...kids) {
   const n = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -37,7 +37,7 @@ async function api(path, opts = {}) {
   const ct = r.headers.get("content-type") || "";
   const body = ct.includes("json") ? await r.json() : await r.text();
   if (!r.ok) {
-    const e = new Error((body && body.error) || `Server vrátil ${r.status}`);
+    const e = new Error((body && body.error) || `Server returned ${r.status}`);
     e.status = r.status; e.body = body;
     throw e;
   }
@@ -57,18 +57,21 @@ function clock(ms) {
   return h ? `${h}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}` : `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
 }
 function ago(sec) {
-  if (sec < 90) return "teď";
-  if (sec < 3600) return `před ${Math.round(sec / 60)} min`;
-  if (sec < 86400) return `před ${Math.round(sec / 3600)} h`;
-  return `před ${Math.round(sec / 86400)} dny`;
+  if (sec < 90) return "just now";
+  if (sec < 3600) return `${Math.round(sec / 60)} min ago`;
+  if (sec < 86400) return `${Math.round(sec / 3600)} h ago`;
+  return `${Math.round(sec / 86400)} days ago`;
 }
-function datumKratce(d) { const [, m, dd] = (d || "").split("-"); return dd ? `${+dd}. ${+m}.` : ""; }
-function isoDen(ms) { const d = new Date(ms); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); }
-function nazevJobu(j) { return j.nazev || j.predmet || j.soubor || "Přednáška"; }
-function stavText(j) {
-  if (j.stav === "prepisuje") return FAZE[j.faze] || STAV.prepisuje;
-  if (j.stav === "nahrava") return j.live ? "Nahrává se" : `Odesláno ${Math.floor((100 * j.prijato) / j.velikost)} %`;
-  return STAV[j.stav] || j.stav;
+function shortDate(d) {
+  const [y, m, dd] = (d || "").split("-").map(Number);
+  return y ? new Date(y, m - 1, dd).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
+}
+function isoDay(ms) { const d = new Date(ms); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); }
+function titleOf(j) { return j.title || j.subject || j.filename || "Lecture"; }
+function statusText(j) {
+  if (j.status === "transcribing") return PHASE[j.phase] || STATUS.transcribing;
+  if (j.status === "uploading") return j.live ? "Recording" : `Sent ${Math.floor((100 * j.received) / j.size)}%`;
+  return STATUS[j.status] || j.status;
 }
 function render(...nodes) { app.replaceChildren(...nodes.filter((n) => n != null && n !== false)); }
 function stopPoll() { clearTimeout(timer); timer = null; }
@@ -78,11 +81,11 @@ function poll(fn, ms) {
   timer = setTimeout(tick, ms);
 }
 function offlineNote(e) {
-  return el("p", { class: "notice" }, e.status === 403 ? e.message : "Server teď nejde zastihnout. Je v telefonu zapnutý Tailscale?");
+  return el("p", { class: "notice" }, e.status === 403 ? e.message : "Can't reach the server right now. Is Tailscale on in your phone?");
 }
-const back = (label = "Zpět") => el("a", { class: "back", href: "#/" }, el("span", { "aria-hidden": "true" }, "‹"), label);
+const back = (label = "Back") => el("a", { class: "back", href: "#/" }, el("span", { "aria-hidden": "true" }, "\u2039"), label);
 
-// ---------- nahrávky v telefonu (IndexedDB): nic se neztratí, ani když aplikace spadne ----------
+// ---------- recordings on the phone (IndexedDB): nothing is lost, even if the app crashes ----------
 const DB = (() => {
   let dbp;
   const open = () => dbp ||= new Promise((res, rej) => {
@@ -113,9 +116,9 @@ const DB = (() => {
   };
 })();
 
-// ---------- živé odesílání a náhled přepisu ----------
-// Během nahrávání se hotové úseky průběžně posílají na server; Mac je přepisuje a text se ukazuje v panelu.
-// Kdyby spojení vypadlo, nahrávka se dál ukládá v telefonu a po obnovení se dohraje.
+// ---------- live upload and transcript preview ----------
+// While recording, finished chunks are sent to the server continuously; the Mac transcribes them and the text
+// shows in a panel. If the connection drops, the recording keeps saving on the phone and catches up afterwards.
 const LV = { jobId: null, off: 0, p: null, again: false, err: null, segs: [], n: 0, draft: "", seen: 0, now: 0, at: 0, timer: null };
 function lvReset() { Object.assign(LV, { jobId: null, off: 0, p: null, again: false, err: null, segs: [], n: 0, draft: "", seen: 0, now: 0, at: 0 }); clearInterval(LV.timer); }
 function lvPump() {
@@ -126,9 +129,9 @@ function lvPump() {
         LV.again = false;
         if (!LV.jobId) {
           const j = await api("/jobs", { method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ live: true, soubor: recName(R.rec), velikost: 0, datum: isoDen(R.rec.started), zdroj: "sal",
-              predmet: localStorage.getItem("lecternLastSubject") || "", fingerprint: "rec:" + R.rec.id }) });
-          LV.jobId = j.id; LV.off = j.prijato || 0; R.rec.jobId = j.id;
+            body: JSON.stringify({ live: true, filename: recName(R.rec), size: 0, date: isoDay(R.rec.started), source: "room",
+              subject: localStorage.getItem("lecternLastSubject") || "", fingerprint: "rec:" + R.rec.id }) });
+          LV.jobId = j.id; LV.off = j.received || 0; R.rec.jobId = j.id;
           await DB.put(R.rec);
         }
         const all = new Blob(await DB.blobs(R.rec.id));
@@ -136,15 +139,15 @@ function lvPump() {
           try {
             const r = await api(`/jobs/${LV.jobId}/chunk?offset=${LV.off}`,
               { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: all.slice(LV.off, LV.off + CHUNK) });
-            LV.off = r.prijato;
+            LV.off = r.received;
           } catch (e) {
-            if (e.status === 409 && e.body && typeof e.body.prijato === "number") { LV.off = e.body.prijato; continue; }
+            if (e.status === 409 && e.body && typeof e.body.received === "number") { LV.off = e.body.received; continue; }
             throw e;
           }
         }
         LV.err = null;
       } while (LV.again);
-    } catch (e) { LV.err = e.message || "chyba"; }
+    } catch (e) { LV.err = e.message || "error"; }
     finally { LV.p = null; }
   })();
   return LV.p;
@@ -153,31 +156,31 @@ async function lvPoll() {
   if (!LV.jobId || R.state === "idle") return;
   try {
     const d = await api(`/jobs/${LV.jobId}/live?since=${LV.n}`);
-    LV.segs.push(...d.segmenty); LV.n = d.pocet; LV.draft = d.draft; LV.seen = d.worker_seen; LV.now = d.now; LV.at = d.at;
-  } catch { /* stav ukáže lvRender podle LV.err */ }
+    LV.segs.push(...d.segments); LV.n = d.count; LV.draft = d.draft; LV.seen = d.worker_seen; LV.now = d.now; LV.at = d.at;
+  } catch { /* lvRender shows the state based on LV.err */ }
   lvRender();
 }
 function lvStatus() {
-  if (LV.err) return "Spojení vypadlo. Ukládá se v telefonu a dohraje se.";
-  if (!LV.jobId) return "Připojuji…";
-  if (LV.now && LV.now - LV.seen > 90) return "Mac spí. Živý text se zapne po jeho probuzení, celý přepis přijde po nahrávce.";
-  if (!LV.segs.length && !LV.draft) return elapsed() < 25000 ? "Čekám na první text…" : "Zatím žádná řeč k přepisu.";
-  return "Přepisuje Mac, s odstupem několika sekund.";
+  if (LV.err) return "Connection lost. Saving on the phone, it will catch up.";
+  if (!LV.jobId) return "Connecting\u2026";
+  if (LV.now && LV.now - LV.seen > 90) return "Your Mac is asleep. Live text resumes when it wakes; the full transcript arrives after the recording.";
+  if (!LV.segs.length && !LV.draft) return elapsed() < 25000 ? "Waiting for the first words\u2026" : "No speech to transcribe yet.";
+  return "Your Mac is transcribing, a few seconds behind.";
 }
 function hms(sec) { const s = Math.floor(sec), m = Math.floor(s / 60); return m >= 60 ? `${Math.floor(m / 60)}:${pad(m % 60)}:${pad(s % 60)}` : `${pad(m)}:${pad(s % 60)}`; }
 function lvRender() {
   const body = document.getElementById("live-body"), st = document.getElementById("live-s");
   if (!body) return;
   st.textContent = lvStatus();
-  const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 40;  // jen když čteš nejnovější text
+  const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 40;  // only follow if you are reading the newest text
   const rows = LV.segs.slice(-60).map((x) => el("div", { class: "lv" }, el("time", {}, hms(x.start)), el("p", {}, x.text)));
-  if (LV.draft) rows.push(el("div", { class: "lv draft" }, el("time", {}, "…"), el("p", {}, LV.draft)));
+  if (LV.draft) rows.push(el("div", { class: "lv draft" }, el("time", {}, "\u2026"), el("p", {}, LV.draft)));
   body.replaceChildren(...rows);
   if (stick) body.scrollTop = body.scrollHeight;
 }
 function liveBox() {
-  return el("section", { class: "livebox", "aria-label": "Živý přepis" },
-    el("div", { class: "live-head" }, el("span", { class: "live-t" }, "Živý přepis"), el("span", { class: "live-s", id: "live-s" })),
+  return el("section", { class: "livebox", "aria-label": "Live transcript" },
+    el("div", { class: "live-head" }, el("span", { class: "live-t" }, "Live transcript"), el("span", { class: "live-s", id: "live-s" })),
     el("div", { class: "live-body", id: "live-body" }));
 }
 async function lvFinish(rec) {
@@ -193,22 +196,22 @@ async function lvFinish(rec) {
   const id = LV.jobId;
   await DB.del(rec.id).catch(() => {});
   lvReset();
-  toast("Nahráno. Mac to hned dopřepíše celé.");
-  location.hash = `#/nazev/${id}`;
+  toast("Uploaded. Your Mac is finishing the full transcript.");
+  location.hash = `#/name/${id}`;
   return true;
 }
 
-// ---------- nahrávání mikrofonem ----------
+// ---------- recording with the microphone ----------
 const R = { state: "idle", mr: null, stream: null, id: null, rec: null, acc: 0, since: 0, level: 0, ac: null, an: null, lock: null, chain: Promise.resolve(), raf: 0 };
 const elapsed = () => R.acc + (R.state === "rec" ? performance.now() - R.since : 0);
 
 async function recStart() {
   if (R.state !== "idle") return;
-  if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) return toast("Tady nahrávat nejde. Použij Přidat soubor.");
+  if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) return toast("Recording isn't available here. Use Add a file.");
   try {
     R.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true, channelCount: 1 } });
   } catch {
-    return toast("Bez mikrofonu to nepůjde. Povol ho v Nastavení telefonu.", 5000);
+    return toast("Recording needs the microphone. Allow it in your phone's settings.", 5000);
   }
   const mime = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"].find((m) => MediaRecorder.isTypeSupported(m)) || "";
   R.mr = new MediaRecorder(R.stream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 64000 });
@@ -221,10 +224,10 @@ async function recStart() {
   R.mr.ondataavailable = (e) => {
     if (!e.data?.size) return;
     R.chain = R.chain.then(() => DB.add(id, e.data)).then(() => { R.rec.dur = Math.round(elapsed() / 1000); return DB.put(R.rec); }).then(() => { lvPump(); })
-      .catch(() => toast("Do telefonu se nedá ukládat. Není plné úložiště?", 6000));
+      .catch(() => toast("Can't save on the phone. Is the storage full?", 6000));
   };
-  R.mr.onerror = () => recStop("Nahrávání se nečekaně zastavilo. Co se nahrálo, je uložené.");
-  R.stream.getAudioTracks()[0].onended = () => { if (R.state !== "idle") recStop("Mikrofon se přerušil (hovor nebo odchod z aplikace). Co se nahrálo, je uložené."); };
+  R.mr.onerror = () => recStop("Recording stopped unexpectedly. What was recorded is saved.");
+  R.stream.getAudioTracks()[0].onended = () => { if (R.state !== "idle") recStop("The microphone was interrupted (a call, or leaving the app). What was recorded is saved."); };
   R.mr.start(5000);
   R.acc = 0; R.since = performance.now(); R.state = "rec";
   try {
@@ -274,7 +277,7 @@ async function wake(on) {
   try {
     if (on && "wakeLock" in navigator) R.lock = await navigator.wakeLock.request("screen");
     if (!on) { await R.lock?.release(); R.lock = null; }
-  } catch { /* nepodporováno */ }
+  } catch { /* not supported */ }
 }
 function tick() {
   const buf = new Uint8Array(1024);
@@ -299,21 +302,21 @@ function tick() {
 function recName(rec) {
   const d = new Date(rec.started), m = rec.mime;
   const ext = m.includes("webm") ? "webm" : m.includes("ogg") ? "ogg" : "m4a";
-  return `Nahrávka ${d.getDate()}. ${d.getMonth() + 1}. ${pad(d.getHours())}.${pad(d.getMinutes())}.${ext}`;
+  return `Recording ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}.${ext}`;
 }
 async function openRecording(rec) {
   const blobs = await DB.blobs(rec.id);
-  if (!blobs.length) { await DB.del(rec.id); toast("Nahrávka je prázdná."); return route(); }
+  if (!blobs.length) { await DB.del(rec.id); toast("The recording is empty."); return route(); }
   pending = { file: new File(blobs, recName(rec), { type: rec.mime.split(";")[0], lastModified: rec.started }), recId: rec.id, dur: rec.dur };
-  if (location.hash === "#/nahrat") viewUpload(); else location.hash = "#/nahrat";
+  if (location.hash === "#/add") viewUpload(); else location.hash = "#/add";
 }
 addEventListener("beforeunload", (e) => { if (R.state !== "idle") e.preventDefault(); });
 
-// ---------- hlavní obrazovka ----------
+// ---------- home screen ----------
 let heroBox, listBox, macBox;
 async function viewHome() {
   heroBox = el("section", { class: "hero", "aria-live": "polite" });
-  listBox = el("section", { class: "recent", "aria-label": "Nedávné přednášky" });
+  listBox = el("section", { class: "recent", "aria-label": "Recent lectures" });
   macBox = el("span", { class: "worker" });
   render(el("header", { class: "top" }, macBox), heroBox, listBox);
   drawHero();
@@ -325,10 +328,10 @@ function drawHero() {
   if (R.state === "idle") {
     heroBox.className = "hero";
     heroBox.replaceChildren(
-      el("button", { class: "orb", onclick: recStart, "aria-label": "Začít nahrávat" }, el("span", { class: "dot" })),
-      el("h1", { class: "hero-title" }, "Začít nahrávat"),
-      el("p", { class: "hero-sub" }, "Během nahrávání uvidíš živý přepis."),
-      el("a", { class: "btn ghost", href: "#/nahrat" }, "Přidat soubor"));
+      el("button", { class: "orb", onclick: recStart, "aria-label": "Start recording" }, el("span", { class: "dot" })),
+      el("h1", { class: "hero-title" }, "Start recording"),
+      el("p", { class: "hero-sub" }, "You'll see a live transcript while you record."),
+      el("a", { class: "btn ghost", href: "#/add" }, "Add a file"));
     FX.focus(null);
     return;
   }
@@ -336,15 +339,15 @@ function drawHero() {
   heroBox.className = "hero live" + (rec ? "" : " paused");
   const anchor = el("span", { class: "orb anchor", "aria-hidden": "true" });
   heroBox.replaceChildren(
-    el("p", { class: "state" }, el("span", { class: "beacon" }), rec ? "Nahrává se" : "Pozastaveno"),
+    el("p", { class: "state" }, el("span", { class: "beacon" }), rec ? "Recording" : "Paused"),
     el("p", { class: "timer", id: "timer", role: "timer" }, clock(elapsed())),
     el("div", { class: "meter", "aria-hidden": "true" }, el("span", { id: "lvl" })),
     el("div", { class: "controls" },
-      rec ? el("button", { class: "btn soft", onclick: recPause }, el("span", { class: "i-pause", "aria-hidden": "true" }), "Pozastavit")
-        : el("button", { class: "btn key", onclick: recResume }, el("span", { class: "i-play", "aria-hidden": "true" }), "Pokračovat"),
-      el("button", { class: "btn stop", onclick: () => confirm("Ukončit nahrávání a připravit ho k odeslání?") && recStop() },
-        el("span", { class: "i-stop", "aria-hidden": "true" }), "Ukončit")),
-    el("p", { class: "hint" }, "Nech aplikaci otevřenou a obrazovku zapnutou. Ukládá se do telefonu a průběžně se posílá na Mac."),
+      rec ? el("button", { class: "btn soft", onclick: recPause }, el("span", { class: "i-pause", "aria-hidden": "true" }), "Pause")
+        : el("button", { class: "btn key", onclick: recResume }, el("span", { class: "i-play", "aria-hidden": "true" }), "Resume"),
+      el("button", { class: "btn stop", onclick: () => confirm("Stop recording and prepare it for sending?") && recStop() },
+        el("span", { class: "i-stop", "aria-hidden": "true" }), "Stop")),
+    el("p", { class: "hint" }, "Keep the app open and the screen on. The recording is saved on your phone and sent to your Mac as you go."),
     liveBox(),
     anchor);
   lvRender();
@@ -354,104 +357,104 @@ async function refreshList() {
   if (!listBox || !listBox.isConnected) return stopPoll();
   let data, unsent = [];
   try { data = await api("/jobs"); } catch (e) { listBox.replaceChildren(offlineNote(e)); macBox.replaceChildren(); return; }
-  try { unsent = (await DB.all()).filter((r) => !(r.id === R.id && R.state !== "idle") && r.id !== upload?.recId); } catch { /* bez IndexedDB */ }
+  try { unsent = (await DB.all()).filter((r) => !(r.id === R.id && R.state !== "idle") && r.id !== upload?.recId); } catch { /* no IndexedDB */ }
   const d = data.now - data.worker_seen;
   macBox.replaceChildren(el("span", { class: "pip" + (data.worker_seen && d < 90 ? " on" : "") }),
-    !data.worker_seen ? "Mac zatím nepřipojen" : d < 90 ? "Mac připojený" : `Mac ${ago(d)}`);
+    !data.worker_seen ? "Mac not connected yet" : d < 90 ? "Mac connected" : `Mac last seen ${ago(d)}`);
   const kids = [];
-  if (upload) kids.push(el("a", { class: "notice", href: "#/nahrat" }, `Odesílám ${upload.name}… ${Math.floor((100 * upload.sent) / upload.size)} %`));
+  if (upload) kids.push(el("a", { class: "notice", href: "#/add" }, `Sending ${upload.name}\u2026 ${Math.floor((100 * upload.sent) / upload.size)}%`));
   for (const r of unsent) {
     kids.push(el("div", { class: "unsent" },
-      el("div", {}, el("p", { class: "u-title" }, r.done ? "Neodeslaná nahrávka" : "Přerušená nahrávka"),
-        el("p", { class: "meta" }, `${new Date(r.started).toLocaleString("cs-CZ", { day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit" })}  ·  ${clock(r.dur * 1000)}`)),
-      el("button", { class: "btn key sm", onclick: () => openRecording(r) }, "Odeslat"),
-      el("button", { class: "btn quiet sm", onclick: async () => { if (confirm("Zahodit tuhle nahrávku? Nejde to vrátit.")) { await DB.del(r.id); refreshList(); } } }, "Zahodit")));
+      el("div", {}, el("p", { class: "u-title" }, r.done ? "Unsent recording" : "Interrupted recording"),
+        el("p", { class: "meta" }, `${new Date(r.started).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}  \u00b7  ${clock(r.dur * 1000)}`)),
+      el("button", { class: "btn key sm", onclick: () => openRecording(r) }, "Send"),
+      el("button", { class: "btn quiet sm", onclick: async () => { if (confirm("Discard this recording? This can't be undone.")) { await DB.del(r.id); refreshList(); } } }, "Discard")));
   }
-  kids.push(el("h2", { class: "sec" }, "Nedávné"));
-  if (!data.jobs.length) kids.push(el("p", { class: "empty" }, "Tady se objeví přepisy. Začni nahrávat, nebo přidej soubor, který už máš."));
+  kids.push(el("h2", { class: "sec" }, "Recent"));
+  if (!data.jobs.length) kids.push(el("p", { class: "empty" }, "Transcripts will show up here. Start recording, or add a file you already have."));
   else kids.push(el("ul", { class: "jobs" }, data.jobs.map((j) => el("li", {},
     el("a", { class: "job", href: `#/j/${j.id}` },
       el("div", { class: "job-main" },
-        el("p", { class: "title" }, nazevJobu(j)),
-        el("p", { class: "meta" }, [datumKratce(j.datum), j.predmet && j.nazev ? j.predmet : null, dur(j.delka_s)].filter(Boolean).join("  ·  "))),
-      el("span", { class: "st " + j.stav }, j.ma_poznamky ? "Poznámky" : stavText(j)))))));
-  kids.push(el("a", { class: "btn quiet wide checklink", href: "#/kontrola" }, "Kontrola telefonu"));
+        el("p", { class: "title" }, titleOf(j)),
+        el("p", { class: "meta" }, [shortDate(j.date), j.subject && j.title ? j.subject : null, dur(j.duration_s)].filter(Boolean).join("  \u00b7  "))),
+      el("span", { class: "st " + j.status }, j.has_notes ? "Notes" : statusText(j)))))));
+  kids.push(el("a", { class: "btn quiet wide checklink", href: "#/check" }, "Phone check"));
   listBox.replaceChildren(...kids);
 }
 
-// ---------- přidání / odeslání ----------
+// ---------- add / send ----------
 function viewUpload() {
   stopPoll();
   if (upload) return drawProgress();
   const p = pending;
-  const idle = "Záznamy, Soubory nebo video z Fotek";
-  const dTitle = el("span", { class: "drop-t" }, p ? p.file.name : "Vybrat nahrávku");
-  const dSub = el("span", { class: "drop-s" }, p ? `${clock((p.dur || 0) * 1000)}  ·  ${mb(p.file.size)}` : idle);
+  const idle = "Voice Memos, Files or a video from Photos";
+  const dTitle = el("span", { class: "drop-t" }, p ? p.file.name : "Choose a recording");
+  const dSub = el("span", { class: "drop-s" }, p ? `${clock((p.dur || 0) * 1000)}  \u00b7  ${mb(p.file.size)}` : idle);
   const file = el("input", { type: "file", id: "f", accept: "audio/*,video/*,.m4a,.mp3,.wav,.mp4,.mov,.aac,.ogg,.opus,.webm,.caf,.flac" });
-  const predmet = el("input", { type: "text", name: "predmet", autocomplete: "on", placeholder: "např. Statistika" });
-  const nazev = el("input", { type: "text", name: "nazev", placeholder: "např. Týden 5, regrese" });
-  const datum = el("input", { type: "date", name: "datum", value: isoDen(p ? p.file.lastModified : Date.now()) });
+  const subject = el("input", { type: "text", name: "subject", autocomplete: "on", placeholder: "e.g. Statistics" });
+  const title = el("input", { type: "text", name: "title", placeholder: "e.g. Week 5, regression" });
+  const date = el("input", { type: "date", name: "date", value: isoDay(p ? p.file.lastModified : Date.now()) });
   const drop = el(p ? "div" : "label", { class: "drop" + (p ? " chosen" : ""), for: p ? null : "f" },
     el("span", { class: "drop-ico", "aria-hidden": "true" }), el("span", { class: "drop-txt" }, dTitle, dSub), p ? null : file);
-  const go = el("button", { class: "btn key wide", type: "submit", disabled: !p }, "Odeslat k přepisu");
-  const last = localStorage.getItem("lecternLastSubject"); if (last) predmet.value = last;
+  const go = el("button", { class: "btn key wide", type: "submit", disabled: !p }, "Send for transcription");
+  const last = localStorage.getItem("lecternLastSubject"); if (last) subject.value = last;
   file.addEventListener("change", () => {
     const f = file.files[0];
-    dTitle.textContent = f ? f.name : "Vybrat nahrávku";
-    dSub.textContent = f ? `${mb(f.size)}  ·  Změnit` : idle;
+    dTitle.textContent = f ? f.name : "Choose a recording";
+    dSub.textContent = f ? `${mb(f.size)}  \u00b7  Change` : idle;
     drop.classList.toggle("chosen", !!f);
     go.disabled = !f;
-    if (f && !nazev.value) nazev.value = f.name.replace(/\.[^.]+$/, "");
+    if (f && !title.value) title.value = f.name.replace(/\.[^.]+$/, "");
   });
-  const seg = (v, label, checked) => el("label", {}, el("input", { type: "radio", name: "zdroj", value: v, checked }), el("span", {}, label));
+  const seg = (v, label, checked) => el("label", {}, el("input", { type: "radio", name: "source", value: v, checked }), el("span", {}, label));
   const form = el("form", {
     onsubmit: (ev) => {
       ev.preventDefault();
       const f = p ? p.file : file.files[0]; if (!f) return;
-      localStorage.setItem("lecternLastSubject", predmet.value.trim());
-      startUpload(f, { predmet: predmet.value.trim(), nazev: nazev.value.trim(), datum: datum.value,
-        zdroj: form.querySelector("input[name=zdroj]:checked").value }, p?.recId);
+      localStorage.setItem("lecternLastSubject", subject.value.trim());
+      startUpload(f, { subject: subject.value.trim(), title: title.value.trim(), date: date.value,
+        source: form.querySelector("input[name=source]:checked").value }, p?.recId);
     },
   },
     drop,
-    el("label", {}, el("span", { class: "lab" }, "Předmět"), predmet),
-    el("label", {}, el("span", { class: "lab" }, "Název"), nazev),
-    el("label", {}, el("span", { class: "lab" }, "Datum"), datum),
-    el("div", {}, el("span", { class: "lab" }, "Kde se nahrávalo"),
-      el("div", { class: "seg", role: "radiogroup", "aria-label": "Kde se nahrávalo" },
-        seg("sal", "V sále", true), seg("teams", "Online hovor", false))),
+    el("label", {}, el("span", { class: "lab" }, "Subject"), subject),
+    el("label", {}, el("span", { class: "lab" }, "Title"), title),
+    el("label", {}, el("span", { class: "lab" }, "Date"), date),
+    el("div", {}, el("span", { class: "lab" }, "Where was it recorded"),
+      el("div", { class: "seg", role: "radiogroup", "aria-label": "Where was it recorded" },
+        seg("room", "In the room", true), seg("call", "Online call", false))),
     go);
-  render(back(), el("h1", { class: "page" }, p ? "Odeslat nahrávku" : "Přidat soubor"), form);
+  render(back(), el("h1", { class: "page" }, p ? "Send recording" : "Add a file"), form);
 }
 
 async function startUpload(f, meta, recId) {
   const fp = recId ? "rec:" + recId : [f.name, f.size, f.lastModified].join("|");
-  upload = { name: f.name, size: f.size, sent: 0, state: "Připravuji…", error: null, recId, file: f, meta };
+  upload = { name: f.name, size: f.size, sent: 0, state: "Preparing\u2026", error: null, recId, file: f, meta };
   if (recId) pending = null;
   drawProgress();
   const ownLock = R.state === "idle";
   if (ownLock) await wake(true);
   try {
     const job = await retry(() => api("/jobs", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...meta, soubor: f.name, velikost: f.size, fingerprint: fp }) }));
-    let off = job.prijato || 0;
-    if (off) upload.state = "Navazuji, kde se přestalo…";
+      body: JSON.stringify({ ...meta, filename: f.name, size: f.size, fingerprint: fp }) }));
+    let off = job.received || 0;
+    if (off) upload.state = "Resuming where it stopped\u2026";
     while (off < f.size) {
-      upload.sent = off; upload.state = "Odesílám"; drawProgress();
+      upload.sent = off; upload.state = "Sending"; drawProgress();
       try {
         const r = await retry(() => api(`/jobs/${job.id}/chunk?offset=${off}`,
           { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: f.slice(off, off + CHUNK) }));
-        off = r.prijato;
+        off = r.received;
       } catch (e) {
-        if (e.status === 409 && e.body && typeof e.body.prijato === "number") { off = e.body.prijato; continue; }
+        if (e.status === 409 && e.body && typeof e.body.received === "number") { off = e.body.received; continue; }
         throw e;
       }
     }
-    upload.sent = f.size; upload.state = "Dokončuji…"; drawProgress();
+    upload.sent = f.size; upload.state = "Finishing\u2026"; drawProgress();
     await retry(() => api(`/jobs/${job.id}/finish`, { method: "POST" }));
     if (recId) await DB.del(recId).catch(() => {});
     upload = null;
-    toast("Odesláno. Mac to přepíše, jakmile bude vzhůru.");
+    toast("Sent. Your Mac will transcribe it as soon as it's awake.");
     location.hash = `#/j/${job.id}`;
   } catch (e) {
     upload.error = e.message; drawProgress();
@@ -463,53 +466,53 @@ async function retry(fn) {
   for (let i = 0; ; i++) {
     try { return await fn(); } catch (e) {
       if ((e.status && e.status < 500) || i >= 8) throw e;
-      if (upload) { upload.state = `Spojení vypadlo, zkouším znovu (${i + 1}/8)…`; drawProgress(); }
+      if (upload) { upload.state = `Connection lost, retrying (${i + 1}/8)\u2026`; drawProgress(); }
       await sleep(Math.min(30000, 1500 * 2 ** i));
     }
   }
 }
 function drawProgress() {
-  if (location.hash !== "#/nahrat" || !upload) return;
+  if (location.hash !== "#/add" || !upload) return;
   const u = upload, pct = Math.floor((100 * u.sent) / u.size);
   const fill = el("span", { class: "fill" });
-  const view = [back("Domů"), el("h1", { class: "page" }, "Odesílám"),
+  const view = [back("Home"), el("h1", { class: "page" }, "Sending"),
     el("p", { class: "meta" }, u.name),
     el("div", { class: "progress" },
-      el("p", { class: "num" }, `${pct} %`),
+      el("p", { class: "num" }, `${pct}%`),
       el("div", { class: "track", role: "progressbar", "aria-valuenow": pct, "aria-valuemin": 0, "aria-valuemax": 100 }, fill),
-      el("p", { class: "hint" }, `${mb(u.sent)} z ${mb(u.size)}${u.error ? "" : `. ${u.state}`}`))];
+      el("p", { class: "hint" }, `${mb(u.sent)} of ${mb(u.size)}${u.error ? "" : `. ${u.state}`}`))];
   if (u.error) {
     view.push(el("p", { class: "err" }, u.error),
-      el("button", { class: "btn key wide", onclick: () => { const { file, meta, recId } = u; upload = null; startUpload(file, meta, recId); } }, "Zkusit znovu"),
-      el("p", { class: "hint" }, "Naváže se tam, kde odesílání skončilo."));
+      el("button", { class: "btn key wide", onclick: () => { const { file, meta, recId } = u; upload = null; startUpload(file, meta, recId); } }, "Try again"),
+      el("p", { class: "hint" }, "It picks up where the upload stopped."));
   } else {
-    view.push(el("p", { class: "hint" }, "Klidně se vrať domů. Odesílání poběží dál, dokud je aplikace otevřená."));
+    view.push(el("p", { class: "hint" }, "Feel free to go back home. Sending continues while the app is open."));
   }
   render(...view);
   requestAnimationFrame(() => (fill.style.transform = `scaleX(${pct / 100})`));
 }
 
-// ---------- kontrola telefonu ----------
-// Všechno, na čem stojí nahrávání v hodině: server, Mac, instalace na plochu, mikrofon, držení displeje, úložiště.
+// ---------- phone check ----------
+// Everything that recording in a lecture depends on: server, Mac, home-screen install, microphone, screen wake lock, storage.
 async function viewCheck() {
   FX.reading(false);
   const rows = [];
   const list = el("div", { class: "checks" });
-  const sum = el("p", { class: "meta" }, "Zkouším…");
+  const sum = el("p", { class: "meta" }, "Checking\u2026");
   const row = (state, title, detail, fix) => rows.push({ state, title, detail, fix });
   const draw = () => {
     list.replaceChildren(...rows.map((r) => el("div", { class: "check " + r.state },
       el("span", { class: "cdot", "aria-hidden": "true" }),
       el("div", {}, el("p", { class: "c-t" }, r.title), el("p", { class: "c-d" }, r.detail), r.fix ? el("p", { class: "c-f" }, r.fix) : null))));
     const bad = rows.filter((r) => r.state === "bad").length, warn = rows.filter((r) => r.state === "warn").length;
-    sum.textContent = !rows.length ? "Zkouším…" : bad ? `${bad} věcí je potřeba opravit.` : warn ? "Funguje, ale pár věcí stojí za pozornost." : "Všechno je v pořádku.";
+    sum.textContent = !rows.length ? "Checking\u2026" : bad ? `${bad} thing${bad > 1 ? "s" : ""} to fix.` : warn ? "Works, but a few things deserve attention." : "Everything looks good.";
   };
-  const mic = el("button", { class: "btn soft wide", onclick: testMic }, "Vyzkoušet mikrofon");
-  const again = el("button", { class: "btn key wide", onclick: run }, "Zkontrolovat znovu");
-  render(back("Domů"), el("h1", { class: "page" }, "Kontrola telefonu"), sum, list, mic, again);
+  const mic = el("button", { class: "btn soft wide", onclick: testMic }, "Test the microphone");
+  const again = el("button", { class: "btn key wide", onclick: run }, "Check again");
+  render(back("Home"), el("h1", { class: "page" }, "Phone check"), sum, list, mic, again);
 
   async function testMic() {
-    mic.disabled = true; mic.textContent = "Poslouchám 3 s, mluv…";
+    mic.disabled = true; mic.textContent = "Listening for 3 s, say something\u2026";
     try {
       const st = await navigator.mediaDevices.getUserMedia({ audio: true });
       const ac = new (window.AudioContext || window.webkitAudioContext)(), an = ac.createAnalyser(); an.fftSize = 1024;
@@ -518,174 +521,174 @@ async function viewCheck() {
       const end = performance.now() + 3000;
       while (performance.now() < end) { an.getByteTimeDomainData(buf); let s2 = 0; for (const v of buf) s2 += (v - 128) ** 2; peak = Math.max(peak, Math.sqrt(s2 / buf.length)); await sleep(60); }
       st.getTracks().forEach((t) => t.stop()); ac.close().catch(() => {});
-      toast(peak > 6 ? "Mikrofon slyší. Je to v pořádku." : "Mikrofon je tichý. Mluv blíž nebo zkontroluj, jestli ho něco nezakrývá.", 5000);
-    } catch { toast("Mikrofon není povolený. Povol ho v Nastavení telefonu.", 5000); }
-    mic.disabled = false; mic.textContent = "Vyzkoušet mikrofon";
+      toast(peak > 6 ? "The microphone hears you. All good." : "The microphone is quiet. Speak closer or check that nothing covers it.", 5000);
+    } catch { toast("The microphone isn't allowed. Allow it in your phone's settings.", 5000); }
+    mic.disabled = false; mic.textContent = "Test the microphone";
     run();
   }
   async function run() {
     rows.length = 0; draw();
-    // server a Mac
+    // server and Mac
     try {
       const t0 = performance.now(); const d = await api("/jobs"); const ms = Math.round(performance.now() - t0);
-      row(ms < 1500 ? "ok" : "warn", "Server", `Odpovídá za ${ms} ms.`, ms < 1500 ? "" : "Pomalé spojení. Nahrávka se ukládá v telefonu a dohraje se později.");
+      row(ms < 1500 ? "ok" : "warn", "Server", `Responds in ${ms} ms.`, ms < 1500 ? "" : "Slow connection. Recordings are saved on the phone and catch up later.");
       const age = d.now - d.worker_seen;
-      row(d.worker_seen && age < 90 ? "ok" : "warn", "Mac", !d.worker_seen ? "Zatím se nepřipojil." : age < 90 ? "Připojený, přepisuje hned." : `Naposledy se ozval ${ago(age)}.`,
-        d.worker_seen && age < 90 ? "" : "Živý přepis nepoběží, dokud Mac nebude vzhůru. Nahrávat jde dál a přepis se dodělá později.");
+      row(d.worker_seen && age < 90 ? "ok" : "warn", "Mac", !d.worker_seen ? "Has not connected yet." : age < 90 ? "Connected, transcribes right away." : `Last seen ${ago(age)}.`,
+        d.worker_seen && age < 90 ? "" : "Live text won't run until the Mac is awake. You can still record; the transcript is finished later.");
     } catch (e) {
-      row("bad", "Server", e.status === 403 ? e.message : "Nejde se připojit.", "Zapni v telefonu Tailscale a zkus to znovu.");
+      row("bad", "Server", e.status === 403 ? e.message : "Can't connect.", "Turn on Tailscale in your phone and try again.");
     }
-    // instalace a prostředí
+    // install and environment
     const standalone = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
-    row(standalone ? "ok" : "warn", "Aplikace na ploše", standalone ? "Spuštěno z plochy." : "Běží v prohlížeči.", standalone ? "" : "Safari → Sdílet → Přidat na plochu. Jen tak drží displej zapnutý a nahrávky mají trvalé úložiště.");
-    row(isSecureContext ? "ok" : "bad", "Zabezpečené spojení", isSecureContext ? "HTTPS." : "Bez HTTPS nejde nahrávat.", isSecureContext ? "" : "Otevři adresu přes https.");
-    // nahrávání
+    row(standalone ? "ok" : "warn", "Home-screen app", standalone ? "Launched from the home screen." : "Running in the browser.", standalone ? "" : "Safari: Share, then Add to Home Screen. Only then does the screen stay on and recordings get persistent storage.");
+    row(isSecureContext ? "ok" : "bad", "Secure connection", isSecureContext ? "HTTPS." : "Recording doesn't work without HTTPS.", isSecureContext ? "" : "Open the address over https.");
+    // recording
     const mime = window.MediaRecorder ? ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"].find((m) => MediaRecorder.isTypeSupported(m)) : null;
-    row(mime ? "ok" : "bad", "Nahrávání v aplikaci", mime ? `Podporováno (${mime.split(";")[0]}).` : "Tenhle prohlížeč nenahrává.", mime ? "" : "Použij Záznamy a v aplikaci Přidat soubor.");
+    row(mime ? "ok" : "bad", "Recording in the app", mime ? `Supported (${mime.split(";")[0]}).` : "This browser can't record.", mime ? "" : "Use Voice Memos and Add a file.");
     let perm = "";
-    try { perm = (await navigator.permissions.query({ name: "microphone" })).state; } catch { /* Safari to nemusí umět */ }
-    row(perm === "granted" ? "ok" : perm === "denied" ? "bad" : "warn", "Mikrofon", perm === "granted" ? "Povolený." : perm === "denied" ? "Zakázaný." : "Povolení se zeptá při prvním nahrávání.",
-      perm === "denied" ? "Nastavení telefonu → Safari → Mikrofon → Povolit." : perm === "granted" ? "" : "Tlačítkem níže si mikrofon rovnou vyzkoušíš.");
-    // displej a úložiště
+    try { perm = (await navigator.permissions.query({ name: "microphone" })).state; } catch { /* Safari may not support this */ }
+    row(perm === "granted" ? "ok" : perm === "denied" ? "bad" : "warn", "Microphone", perm === "granted" ? "Allowed." : perm === "denied" ? "Blocked." : "Permission is requested on the first recording.",
+      perm === "denied" ? "Settings, Safari, Microphone, Allow." : perm === "granted" ? "" : "Use the button below to try the microphone now.");
+    // screen and storage
     let wl = "bad";
     if ("wakeLock" in navigator) { try { const l = await navigator.wakeLock.request("screen"); await l.release(); wl = "ok"; } catch { wl = "warn"; } }
-    row(wl, "Držení displeje", wl === "ok" ? "Funguje, displej se při nahrávání nezamkne." : wl === "warn" ? "Prohlížeč to teď odmítl." : "Není podporováno.",
-      wl === "ok" ? "" : "Vypni Úsporný režim a nastav Zámek displeje na Nikdy, nebo nahrávej v Záznamech.");
+    row(wl, "Screen stays on", wl === "ok" ? "Works, the screen won't lock while recording." : wl === "warn" ? "The browser refused right now." : "Not supported.",
+      wl === "ok" ? "" : "Turn off Low Power Mode and set Auto-Lock to Never, or record in Voice Memos.");
     let persisted = false;
     try { persisted = (await navigator.storage?.persisted?.()) || (await navigator.storage?.persist?.()); } catch { /* */ }
     let free = "";
-    try { const e = await navigator.storage.estimate(); free = `, zbývá asi ${mb(Math.max(0, e.quota - e.usage))}`; } catch { /* */ }
-    row(persisted ? "ok" : "warn", "Úložiště v telefonu", persisted ? `Trvalé${free}.` : `Může se smazat při nedostatku místa${free}.`, persisted ? "" : "Přidáním na plochu se úložiště zpravidla zajistí.");
+    try { const e = await navigator.storage.estimate(); free = `, about ${mb(Math.max(0, e.quota - e.usage))} free`; } catch { /* */ }
+    row(persisted ? "ok" : "warn", "Phone storage", persisted ? `Persistent${free}.` : `May be cleared when space runs low${free}.`, persisted ? "" : "Adding the app to the home screen usually secures storage.");
     try {
-      const k = "kontrola-" + Date.now();
+      const k = "check-" + Date.now();
       await DB.put({ id: k, started: Date.now(), dur: 0, done: true, mime: "x" }); await DB.del(k);
-      row("ok", "Ukládání nahrávky", "Zápis do telefonu funguje.", "");
-    } catch { row("bad", "Ukládání nahrávky", "Zápis do telefonu selhal.", "V soukromém prohlížení to nejde. Otevři aplikaci z plochy."); }
+      row("ok", "Saving recordings", "Writing to the phone works.", "");
+    } catch { row("bad", "Saving recordings", "Writing to the phone failed.", "Private browsing can't do this. Open the app from the home screen."); }
     const sw = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration("/lectern/").catch(() => null) : null;
-    row(sw ? "ok" : "warn", "Offline obal", sw ? "Aktivní, aplikace se otevře i bez spojení." : "Ještě se nenainstaloval.", sw ? "" : "Otevři aplikaci ještě jednou.");
+    row(sw ? "ok" : "warn", "Offline shell", sw ? "Active, the app opens even without a connection." : "Not installed yet.", sw ? "" : "Open the app once more.");
     draw();
   }
   run();
 }
 
-// ---------- pojmenování po nahrávce ----------
+// ---------- naming a recording after it ends ----------
 async function viewName(id) {
   FX.reading(false);
   let j;
   try { j = await api(`/jobs/${id}`); } catch { location.hash = "#/"; return; }
-  const predmet = el("input", { type: "text", name: "predmet", autocomplete: "on", placeholder: "např. Statistika" });
-  predmet.value = j.predmet || localStorage.getItem("lecternLastSubject") || "";
-  const nazev = el("input", { type: "text", name: "nazev", placeholder: "např. Týden 5, regrese" });
-  nazev.value = j.nazev || "";
-  const seg = (v, label) => el("label", {}, el("input", { type: "radio", name: "zdroj", value: v, checked: (j.zdroj || "sal") === v }), el("span", {}, label));
+  const subject = el("input", { type: "text", name: "subject", autocomplete: "on", placeholder: "e.g. Statistics" });
+  subject.value = j.subject || localStorage.getItem("lecternLastSubject") || "";
+  const title = el("input", { type: "text", name: "title", placeholder: "e.g. Week 5, regression" });
+  title.value = j.title || "";
+  const seg = (v, label) => el("label", {}, el("input", { type: "radio", name: "source", value: v, checked: (j.source || "room") === v }), el("span", {}, label));
   const form = el("form", {
     onsubmit: async (ev) => {
       ev.preventDefault();
-      localStorage.setItem("lecternLastSubject", predmet.value.trim());
+      localStorage.setItem("lecternLastSubject", subject.value.trim());
       try {
         await api(`/jobs/${id}/meta`, { method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ predmet: predmet.value.trim(), nazev: nazev.value.trim(), zdroj: form.querySelector("input[name=zdroj]:checked").value }) });
+          body: JSON.stringify({ subject: subject.value.trim(), title: title.value.trim(), source: form.querySelector("input[name=source]:checked").value }) });
       } catch (e) { toast(e.message); return; }
       location.hash = `#/j/${id}`;
     },
   },
-    el("label", {}, el("span", { class: "lab" }, "Předmět"), predmet),
-    el("label", {}, el("span", { class: "lab" }, "Název"), nazev),
-    el("div", {}, el("span", { class: "lab" }, "Kde se nahrávalo"),
-      el("div", { class: "seg", role: "radiogroup", "aria-label": "Kde se nahrávalo" }, seg("sal", "V sále"), seg("teams", "Online hovor"))),
-    el("button", { class: "btn key wide", type: "submit" }, "Uložit"));
-  render(back("Domů"), el("h1", { class: "page" }, "Pojmenovat nahrávku"),
-    el("p", { class: "meta" }, "Hotový přepis už se dělá. Údaje jen usnadní hledání."), form,
-    el("a", { class: "btn quiet wide", href: `#/j/${id}` }, "Přeskočit"));
+    el("label", {}, el("span", { class: "lab" }, "Subject"), subject),
+    el("label", {}, el("span", { class: "lab" }, "Title"), title),
+    el("div", {}, el("span", { class: "lab" }, "Where was it recorded"),
+      el("div", { class: "seg", role: "radiogroup", "aria-label": "Where was it recorded" }, seg("room", "In the room"), seg("call", "Online call"))),
+    el("button", { class: "btn key wide", type: "submit" }, "Save"));
+  render(back("Home"), el("h1", { class: "page" }, "Name this recording"),
+    el("p", { class: "meta" }, "The full transcript is already being made. These details just make it easier to find."), form,
+    el("a", { class: "btn quiet wide", href: `#/j/${id}` }, "Skip"));
 }
 
-// ---------- detail: přepis a poznámky ----------
-async function viewJob(id, tab = "prepis") {
+// ---------- detail: transcript and notes ----------
+async function viewJob(id, tab = "transcript") {
   FX.reading(true);
   let j;
   try { j = await api(`/jobs/${id}`); } catch (e) {
-    render(back(), e.status === 404 ? el("p", { class: "empty" }, "Tahle přednáška už neexistuje.") : offlineNote(e));
+    render(back(), e.status === 404 ? el("p", { class: "empty" }, "This lecture no longer exists.") : offlineNote(e));
     return;
   }
-  if (j.stav === "hotovo") {
+  if (j.status === "done") {
     const [md, notes] = await Promise.all([api(`/jobs/${id}/result`).catch(() => ""), api(`/jobs/${id}/notes`).catch(() => "")]);
     return drawDone(j, md, notes, tab);
   }
   drawWaiting(j);
-  if (j.stav !== "chyba") {
-    let sig = JSON.stringify([j.stav, j.faze, j.faze_text]);
+  if (j.status !== "error") {
+    let sig = JSON.stringify([j.status, j.phase, j.phase_text]);
     poll(async () => {
       if (location.hash !== `#/j/${id}`) return stopPoll();
       const n = await api(`/jobs/${id}`);
-      const s = JSON.stringify([n.stav, n.faze, n.faze_text]);
+      const s = JSON.stringify([n.status, n.phase, n.phase_text]);
       if (s === sig) return;
       sig = s;
-      if (n.stav === "hotovo" || n.stav === "chyba") { stopPoll(); return viewJob(id); }
+      if (n.status === "done" || n.status === "error") { stopPoll(); return viewJob(id); }
       drawWaiting(n);
     }, 4000);
   }
 }
 function facts(j) {
-  return el("p", { class: "meta" }, [j.predmet, datumKratce(j.datum), j.zdroj === "teams" ? "online" : "sál", dur(j.delka_s),
-    j.cas_s ? `přepsáno za ${dur(j.cas_s)}` : null].filter(Boolean).join("  ·  "));
+  return el("p", { class: "meta" }, [j.subject, shortDate(j.date), j.source === "call" ? "online" : "in the room", dur(j.duration_s),
+    j.took_s ? `transcribed in ${dur(j.took_s)}` : null].filter(Boolean).join("  \u00b7  "));
 }
 function drawWaiting(j) {
-  const parts = [back(), el("h1", { class: "page" }, nazevJobu(j)), facts(j)];
-  if (j.stav === "chyba") {
-    parts.push(el("p", { class: "err" }, j.chyba || "Přepis se nepovedl."));
-    if (!j.audio_smazano) parts.push(el("button", { class: "btn key wide", onclick: async () => {
+  const parts = [back(), el("h1", { class: "page" }, titleOf(j)), facts(j)];
+  if (j.status === "error") {
+    parts.push(el("p", { class: "err" }, j.error || "The transcription failed."));
+    if (!j.audio_deleted) parts.push(el("button", { class: "btn key wide", onclick: async () => {
       try { await api(`/jobs/${j.id}/retry`, { method: "POST" }); viewJob(j.id); } catch (e) { toast(e.message); }
-    } }, "Zkusit přepsat znovu"));
+    } }, "Try transcribing again"));
   } else {
-    const text = j.stav === "prepisuje" ? [FAZE[j.faze] || "Přepisuje se", j.faze_text].filter(Boolean).join(": ")
-      : j.stav === "ceka" ? "Čeká na Mac. Když je vzhůru, začne hned; když spí, začne po jeho otevření."
-      : j.live ? "Nahrávání buď ještě běží, nebo se přerušilo. Zbytek se dohraje z telefonu, jakmile otevřeš aplikaci."
-      : `Odesláno ${Math.floor((100 * j.prijato) / j.velikost)} %. Odesílání nedoběhlo; přidej stejný soubor znovu a naváže se.`;
-    parts.push(el("div", { class: "waiting" }, el("span", { class: "st " + j.stav }, STAV[j.stav]), el("p", {}, text)));
+    const text = j.status === "transcribing" ? [PHASE[j.phase] || "Transcribing", j.phase_text].filter(Boolean).join(": ")
+      : j.status === "queued" ? "Waiting for your Mac. If it's awake, it starts right away; if it's asleep, it starts when you open it."
+      : j.live ? "The recording is either still running or was interrupted. The rest is sent from your phone when you open the app."
+      : `Sent ${Math.floor((100 * j.received) / j.size)}%. The upload didn't finish; add the same file again and it resumes.`;
+    parts.push(el("div", { class: "waiting" }, el("span", { class: "st " + j.status }, STATUS[j.status]), el("p", {}, text)));
   }
-  parts.push(el("button", { class: "danger", onclick: () => remove(j) }, "Smazat přednášku"));
+  parts.push(el("button", { class: "danger", onclick: () => remove(j) }, "Delete lecture"));
   render(...parts);
 }
 function tabsFor(j, md, notes, tab) {
   return el("div", { class: "tabs", role: "tablist" },
-    el("button", { role: "tab", "aria-selected": String(tab === "prepis"), onclick: () => drawDone(j, md, notes, "prepis") }, "Přepis"),
-    el("button", { role: "tab", "aria-selected": String(tab === "poznamky"), onclick: () => drawDone(j, md, notes, "poznamky") },
-      "Poznámky", notes ? el("span", { class: "has", "aria-label": "uložené" }) : null));
+    el("button", { role: "tab", "aria-selected": String(tab === "transcript"), onclick: () => drawDone(j, md, notes, "transcript") }, "Transcript"),
+    el("button", { role: "tab", "aria-selected": String(tab === "notes"), onclick: () => drawDone(j, md, notes, "notes") },
+      "Notes", notes ? el("span", { class: "has", "aria-label": "saved" }) : null));
 }
 function drawDone(j, md, notes, tab) {
-  if (tab === "poznamky" && !notes) return editNotes(j, md, "");
-  const name = `${(j.predmet || "prednaska").replace(/[^\w.-]+/g, "-")}-${j.datum}`;
-  const body = tab === "prepis"
+  if (tab === "notes" && !notes) return editNotes(j, md, "");
+  const name = `${(j.subject || "lecture").replace(/[^\w.-]+/g, "-")}-${j.date}`;
+  const body = tab === "transcript"
     ? [el("div", { class: "actions" },
-        el("button", { class: "btn key wide", onclick: () => copy(GEMINI + md, "Zkopírováno i se zadáním. Vlož to do Gemini.") }, "Zkopírovat pro Gemini"),
-        el("button", { class: "btn soft", onclick: () => copy(md, "Přepis zkopírován.") }, "Jen přepis"),
-        el("button", { class: "btn soft", onclick: () => share(md, name + "-prepis.md") }, "Sdílet")),
+        el("button", { class: "btn key wide", onclick: () => copy(NOTES_PROMPT + md, "Copied with the instructions. Paste it into your notes assistant.") }, "Copy for notes assistant"),
+        el("button", { class: "btn soft", onclick: () => copy(md, "Transcript copied.") }, "Transcript only"),
+        el("button", { class: "btn soft", onclick: () => share(md, name + "-transcript.md") }, "Share")),
       transcript(md)]
     : [el("div", { class: "actions" },
-        el("button", { class: "btn soft", onclick: () => copy(notes, "Poznámky zkopírovány.") }, "Zkopírovat"),
-        el("button", { class: "btn soft", onclick: () => editNotes(j, md, notes) }, "Upravit")),
+        el("button", { class: "btn soft", onclick: () => copy(notes, "Notes copied.") }, "Copy"),
+        el("button", { class: "btn soft", onclick: () => editNotes(j, md, notes) }, "Edit")),
       el("article", { class: "reading notes" }, renderNotes(notes))];
-  render(back(), el("h1", { class: "page" }, nazevJobu(j)), facts(j), tabsFor(j, md, notes, tab), ...body,
-    el("button", { class: "danger", onclick: () => remove(j) }, "Smazat přednášku"));
+  render(back(), el("h1", { class: "page" }, titleOf(j)), facts(j), tabsFor(j, md, notes, tab), ...body,
+    el("button", { class: "danger", onclick: () => remove(j) }, "Delete lecture"));
 }
 function editNotes(j, md, notes) {
-  const ta = el("textarea", { rows: 14, placeholder: "Sem vlož poznámky, které ti z přepisu udělalo Gemini." });
+  const ta = el("textarea", { rows: 14, placeholder: "Paste the notes your assistant made from the transcript." });
   ta.value = notes;
   const save = el("button", { class: "btn key wide", onclick: async () => {
     save.disabled = true;
     const text = ta.value.trim() ? ta.value : "";
     try {
       await api(`/jobs/${j.id}/notes`, { method: "PUT", headers: { "Content-Type": "text/markdown; charset=utf-8" }, body: text });
-      toast(text ? "Poznámky uloženy." : "Poznámky smazány.");
-      if (text) drawDone(j, md, text, "poznamky"); else drawDone(j, md, "", "prepis");
+      toast(text ? "Notes saved." : "Notes deleted.");
+      if (text) drawDone(j, md, text, "notes"); else drawDone(j, md, "", "transcript");
     } catch (e) { toast(e.message); save.disabled = false; }
-  } }, "Uložit poznámky");
-  render(back(), el("h1", { class: "page" }, nazevJobu(j)), facts(j), tabsFor(j, md, notes, "poznamky"),
-    el("label", { class: "notes-edit" }, el("span", { class: "lab" }, notes ? "Upravit poznámky" : "Poznámky z Gemini"), ta), save,
-    notes ? null : el("p", { class: "hint gap" }, "V záložce Přepis dej Zkopírovat pro Gemini, vlož to do Gemini a výsledek zkopíruj sem."));
+  } }, "Save notes");
+  render(back(), el("h1", { class: "page" }, titleOf(j)), facts(j), tabsFor(j, md, notes, "notes"),
+    el("label", { class: "notes-edit" }, el("span", { class: "lab" }, notes ? "Edit notes" : "Notes from your assistant"), ta), save,
+    notes ? null : el("p", { class: "hint gap" }, "On the Transcript tab tap Copy for notes assistant, paste it into your assistant, and copy the result back here."));
 }
 function transcript(md) {
-  const box = el("article", { class: "reading", "aria-label": "Přepis" });
+  const box = el("article", { class: "reading", "aria-label": "Transcript" });
   const body = md.replace(/^---[\s\S]*?\n---\n/, "");
   const re = /\[(\d\d:\d\d:\d\d)\]\n([^[]*)/g;
   let m, any = false;
@@ -705,7 +708,7 @@ function renderNotes(md) {
   const out = []; let list = null;
   for (const raw of md.split("\n")) {
     const line = raw.trimEnd();
-    const h = line.match(/^(#{1,4})\s+(.*)/), li = line.match(/^\s*(?:[-*•]|\d+[.)])\s+(.*)/);
+    const h = line.match(/^(#{1,4})\s+(.*)/), li = line.match(/^\s*(?:[-*\u2022]|\d+[.)])\s+(.*)/);
     if (li) { if (!list) out.push(list = el("ul")); list.append(el("li", {}, inline(li[1]))); continue; }
     list = null;
     if (h) out.push(el(h[1].length <= 2 ? "h2" : "h3", {}, h[2].replace(/\*\*/g, "")));
@@ -715,32 +718,32 @@ function renderNotes(md) {
 }
 async function copy(text, msg) {
   try { await navigator.clipboard.writeText(text); toast(msg); }
-  catch { toast("Kopírování se nepovedlo. Zkus Sdílet."); }
+  catch { toast("Copying failed. Try Share."); }
 }
 async function share(md, name) {
   const file = new File([md], name, { type: "text/plain" });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: name }); } catch { /* zrušeno */ }
+    try { await navigator.share({ files: [file], title: name }); } catch { /* cancelled */ }
     return;
   }
   const a = el("a", { href: URL.createObjectURL(file), download: name });
   document.body.append(a); a.click(); a.remove();
 }
 async function remove(j) {
-  if (!confirm(`Smazat „${nazevJobu(j)}“ i s přepisem a poznámkami? Nejde to vrátit.`)) return;
-  try { await api(`/jobs/${j.id}`, { method: "DELETE" }); toast("Smazáno."); location.hash = "#/"; }
+  if (!confirm(`Delete "${titleOf(j)}" with its transcript and notes? This can't be undone.`)) return;
+  try { await api(`/jobs/${j.id}`, { method: "DELETE" }); toast("Deleted."); location.hash = "#/"; }
   catch (e) { toast(e.message); }
 }
 
-// ---------- směrování ----------
+// ---------- routing ----------
 function route() {
   const h = location.hash || "#/";
   stopPoll();
   FX.reading(false);
   window.scrollTo(0, 0);
-  if (h === "#/nahrat") return viewUpload();
-  if (h === "#/kontrola") return viewCheck();
-  const nm = h.match(/^#\/nazev\/([0-9a-f]{32})$/);
+  if (h === "#/add") return viewUpload();
+  if (h === "#/check") return viewCheck();
+  const nm = h.match(/^#\/name\/([0-9a-f]{32})$/);
   if (nm) return viewName(nm[1]);
   const m = h.match(/^#\/j\/([0-9a-f]{32})$/);
   if (m) return viewJob(m[1]);

@@ -1,4 +1,4 @@
-"""Vyrobí PNG ikony PWA (vlna zvuku přes zvýrazňovač) jen s numpy, bez Pillow."""
+"""Makes the PWA PNG icons (a sound wave over a highlighter stripe) with numpy only, no Pillow."""
 import struct
 import sys
 import zlib
@@ -17,11 +17,11 @@ def kresli(n: int, safe: float) -> np.ndarray:
     y, x = np.mgrid[0:N, 0:N].astype(np.float32) / N
     img = np.zeros((N, N, 3), np.float32)
     img[:] = INK
-    c, r = 0.5, safe / 2  # bezpečná oblast (u maskable menší)
-    # zvýrazňovač: šikmý pruh za vlnou
+    c, r = 0.5, safe / 2  # safe area (smaller for the maskable icon)
+    # highlighter: a slanted stripe behind the wave
     band = (np.abs((y - c) + (x - c) * 0.12) < r * 0.20) & (np.abs(x - c) < r * 0.92)
     img[band] = MARK
-    # vlna: 7 zaoblených sloupků
+    # wave: 7 rounded bars
     vysky = [0.28, 0.55, 0.85, 1.0, 0.7, 0.45, 0.25]
     w = r * 0.13
     for i, h in enumerate(vysky):
