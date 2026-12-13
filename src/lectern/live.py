@@ -85,9 +85,18 @@ def live_pass(api, job: dict, cfg: dict, terms: list[str] | None) -> None:
         # room, not against a fixed level
         st["floor"] = min(st.get("floor", 0.0), float(np.percentile(db, 10)))
         if not audio.is_speech(db, st["floor"]):  # silence: don't transcribe (Whisper would invent text)
-            st["end"] = start + max(0.0, duration - 0.6)
-            st["prev"] = []
-            post([], upto=st["end"])
+            # the speaker paused: the sentence still in the draft is final now, confirm it instead of dropping it
+            pending = st.get("pending", [])
+            out, prev = [], st.get("last", "")
+            for sg in pending:
+                prev = _fix(sg["text"], terms, prev)
+                out.append({"start": sg["start"], "text": prev})
+            if out:
+                st["last"] = prev
+            st["end"] = max(start + max(0.0, duration - 0.6), pending[-1]["end"] if pending else 0.0)
+            st["prev"], st["pending"] = [], []
+            answer = post(out, upto=st["end"])
+            _queue_polish(api, i, st, out, answer, terms)
             return
         wav = audio.prepare(st["file"], Path(tmp) / "window.wav", "live", start=start, timeout=60)
         r = transcribe(wav, cfg.get("live_model") or cfg["model"], None, language=cfg.get("language"))  # live_model: a faster model just for the preview
@@ -102,6 +111,7 @@ def live_pass(api, job: dict, cfg: dict, terms: list[str] | None) -> None:
         k = n + 1
     confirmed, rest = segs[:k], segs[k:]
     st["prev"] = [_key(sg["text"]) for sg in rest]
+    st["pending"] = rest  # kept so a pause can confirm them
     out = []
     if confirmed:
         st["end"] = confirmed[-1]["end"]
@@ -111,12 +121,17 @@ def live_pass(api, job: dict, cfg: dict, terms: list[str] | None) -> None:
             out.append({"start": sg["start"], "text": prev})
         st["last"] = prev
     answer = post(out, _fix(" ".join(sg["text"] for sg in rest), terms, st.get("last", "")), st["end"])
-    if POLISHER and out and isinstance(answer, dict) and isinstance(answer.get("count"), int):
-        base = answer["count"] - len(out)  # index of the first new sentence on the server
-        for n, sg in enumerate(out):
-            before = (st.get("tail", "") + " " + " ".join(x["text"] for x in out[:n])).strip()
-            _POLISH_Q.put((api, i, base + n, sg["text"], before[-450:], _topic(terms)))
-        st["tail"] = (st.get("tail", "") + " " + " ".join(x["text"] for x in out)).strip()[-450:]
+    _queue_polish(api, i, st, out, answer, terms)
+
+
+def _queue_polish(api, i: str, st: dict, out: list[dict], answer, terms) -> None:
+    if not (POLISHER and out and isinstance(answer, dict) and isinstance(answer.get("count"), int)):
+        return
+    base = answer["count"] - len(out)  # index of the first new sentence on the server
+    for n, sg in enumerate(out):
+        before = (st.get("tail", "") + " " + " ".join(x["text"] for x in out[:n])).strip()
+        _POLISH_Q.put((api, i, base + n, sg["text"], before[-450:], _topic(terms)))
+    st["tail"] = (st.get("tail", "") + " " + " ".join(x["text"] for x in out)).strip()[-450:]
 
 
 def _topic(terms: list[str] | None) -> str:

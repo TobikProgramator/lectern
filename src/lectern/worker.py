@@ -215,10 +215,11 @@ def polish_final(api: Api, job_id: str, segments: list[dict], meta: dict) -> Non
         # blocks of a few sentences (not single sentences): the model needs surrounding text to fix endings and misheard words
         blocks, cur = [], []
         for sg in segments:
-            cur.append(sg)
-            if sum(len(x["text"]) for x in cur) > 320:
+            # never let a block cross a 30 s timestamp boundary, or the polished transcript loses its timestamps
+            if cur and (int(sg["start"] // 30) != int(cur[0]["start"] // 30) or sum(len(x["text"]) for x in cur) > 320):
                 blocks.append(cur)
                 cur = []
+            cur.append(sg)
         if cur:
             blocks.append(cur)
         out, prev = [], ""
