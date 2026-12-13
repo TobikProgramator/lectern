@@ -50,7 +50,7 @@ function toast(msg, ms = 2800) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pad = (n) => String(n).padStart(2, "0");
-function mb(b) { return b >= 1e9 ? (b / 1e9).toFixed(2) + " GB" : (b / 1e6).toFixed(b < 1e7 ? 1 : 0) + " MB"; }
+function mb(b) { return b >= 1e9 ? (b / 1e9).toFixed(2) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(b < 1e7 ? 1 : 0) + " MB" : Math.max(1, Math.round(b / 1e3)) + " KB"; }
 function dur(s) { return !s ? "" : s < 60 ? Math.round(s) + " s" : Math.round(s / 60) + " min"; }
 function clock(ms) {
   const s = Math.floor(ms / 1000), h = Math.floor(s / 3600);
@@ -67,7 +67,14 @@ function shortDate(d) {
   return y ? new Date(y, m - 1, dd).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
 }
 function isoDay(ms) { const d = new Date(ms); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); }
-function titleOf(j) { return j.title || j.subject || j.filename || "Lecture"; }
+function titleOf(j) {  // a human title: never a file name with its extension
+  if (j.title) return j.title;
+  const f = (j.filename || "").replace(/\.[a-z0-9]{2,5}$/i, "");
+  const t = f.match(/(\d{1,2})[.:](\d{2})$/);  // "Recording 2026-12-13 15.32", older "Nahrávka 13. 12. 14.20"
+  if (/^(Recording|Nahr\u00e1vka)\b/.test(f) && t) return `Recording ${t[1].padStart(2, "0")}:${t[2]}`;
+  return f || j.subject || "Lecture";
+}
+function timeOf(j) { return j.created ? new Date(j.created * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""; }
 function statusText(j) {
   if (j.status === "transcribing") return PHASE[j.phase] || STATUS.transcribing;
   if (j.status === "uploading") return j.live ? "Recording" : `Sent ${Math.floor((100 * j.received) / j.size)}%`;
@@ -419,7 +426,21 @@ async function openRecording(rec) {
 addEventListener("beforeunload", (e) => { if (R.state !== "idle") e.preventDefault(); });
 
 // ---------- home screen ----------
-let heroBox, listBox, macBtn;
+let heroBox, listBox;
+const MAC = { on: false, text: "Checking\u2026" };
+function macStatusBtn() {
+  return el("button", { class: "round mac-btn", "aria-label": "Mac status", onclick: () => toast(MAC.text) }, el("span", { class: "pip" + (MAC.on ? " on" : "") }));
+}
+function updateMac(data) {  // data from /jobs, or null when the server can't be reached
+  if (!data) { MAC.on = false; MAC.text = "Can't reach the server"; }
+  else {
+    const d = data.now - data.worker_seen;
+    MAC.on = !!data.worker_seen && d < 90;
+    MAC.text = !data.worker_seen ? "Mac not connected yet" : MAC.on ? "Mac connected" : `Mac last seen ${ago(d)}`;
+  }
+  document.querySelectorAll(".mac-btn .pip").forEach((p) => { p.className = "pip" + (MAC.on ? " on" : ""); });
+  return data;
+}
 const dock = document.getElementById("dock"), fab = document.getElementById("fab");
 fab.addEventListener("click", recStart);
 function setDock(active) {  // "lectures" | "subjects" | null (hidden); it is also hidden while recording
@@ -443,12 +464,10 @@ async function viewHome() {
   heroBox = el("section", { class: "hero live rec-card", "aria-live": "polite" });
   heroBox.hidden = true;
   listBox = el("section", { class: "recent", "aria-label": "Lectures" });
-  macBtn = el("button", { class: "round", "aria-label": "Mac status", onclick: () => toast(macBtn.dataset.text || "Checking\u2026") }, el("span", { class: "pip" }));
-  const menuBtn = el("button", { class: "round", "aria-label": "Menu", onclick: toggleMenu }, el("span", { class: "burger", "aria-hidden": "true" }));
   searchQ = "";
   const searchBar = el("div", { class: "searchbar" }, el("span", { class: "search-ico", "aria-hidden": "true" }),
     el("input", { type: "search", placeholder: "Search lectures, notes, subjects", "aria-label": "Search", enterkeyhint: "search", autocomplete: "off", oninput: onSearch }));
-  render(el("header", { class: "topbar" }, menuBtn, el("h1", { class: "topbar-title" }, "Lectern"), macBtn), searchBar, heroBox, listBox);
+  render(menuBar("Lectern"), searchBar, heroBox, listBox);
   drawHero();
   await refreshList();
   poll(refreshList, 5000);
@@ -489,23 +508,20 @@ function dayLabel(iso) {
   const diff = Math.round((today - dt) / 864e5);
   return diff === 0 ? `Today, ${short}` : diff === 1 ? `Yesterday, ${short}` : dt.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
 }
-function jobCard(j) {
+function jobCard(j, inSubject = false) {
   const busy = j.status === "uploading" || j.status === "transcribing" || j.status === "queued";
   return el("a", { class: "card job", href: `#/j/${j.id}` },
     el("span", { class: "doc-ico" + (j.has_notes ? " notes" : "") + (busy ? " busy" : "") , "aria-hidden": "true" }),
     el("div", { class: "job-main" },
       el("p", { class: "title" }, titleOf(j)),
-      el("p", { class: "meta" }, [j.subject && j.title ? j.subject : null, dur(j.duration_s)].filter(Boolean).join("  \u00b7  ") || "\u00a0")),
+      el("p", { class: "meta" }, [inSubject ? shortDate(j.date) : j.subject, titleOf(j).includes(timeOf(j)) ? null : timeOf(j), dur(j.duration_s)].filter(Boolean).join("  \u00b7  ") || "\u00a0")),
     j.status === "done" && !j.has_notes ? null : el("span", { class: "st " + j.status }, j.has_notes ? "Notes" : statusText(j)));
 }
 async function refreshList() {
   if (!listBox || !listBox.isConnected) return stopPoll();
   let data, unsent = [];
-  try { data = await api("/jobs"); } catch (e) { listBox.replaceChildren(offlineNote(e)); macBtn.dataset.text = "Can't reach the server"; macBtn.firstChild.className = "pip"; return; }
+  try { data = updateMac(await api("/jobs")); } catch (e) { updateMac(null); listBox.replaceChildren(offlineNote(e)); return; }
   try { unsent = (await DB.all()).filter((r) => !(r.id === R.id && R.state !== "idle") && r.id !== upload?.recId); } catch { /* no IndexedDB */ }
-  const d = data.now - data.worker_seen, on = !!data.worker_seen && d < 90;
-  macBtn.firstChild.className = "pip" + (on ? " on" : "");
-  macBtn.dataset.text = !data.worker_seen ? "Mac not connected yet" : on ? "Mac connected" : `Mac last seen ${ago(d)}`;
   if (searchQ.length >= 2) return;  // search results are on screen, don't replace them
   const kids = [];
   if (upload) kids.push(el("a", { class: "notice", href: "#/add" }, `Sending ${upload.name}\u2026 ${Math.floor((100 * upload.sent) / upload.size)}%`));
@@ -591,16 +607,16 @@ async function runSearch() {
 
 // ---------- subjects ----------
 const jsonH = { "Content-Type": "application/json" };
-function menuBar(title) {
+function menuBar(title) {  // top-level screens: menu, title, Mac status
   const menuBtn = el("button", { class: "round", "aria-label": "Menu", onclick: toggleMenu }, el("span", { class: "burger", "aria-hidden": "true" }));
-  return el("header", { class: "topbar" }, menuBtn, el("h1", { class: "topbar-title" }, title), el("span", { class: "round-spacer", "aria-hidden": "true" }));
+  return el("header", { class: "topbar" }, menuBtn, el("h1", { class: "topbar-title" }, title), macStatusBtn());
 }
 async function viewSubjects() {
   FX.reading(false);
   setDock("subjects");
   const list = el("div");
-  const input = el("input", { type: "text", placeholder: "e.g. Statistics", maxlength: "40", "aria-label": "New subject" });
-  const form = el("form", { class: "panel", onsubmit: async (ev) => {
+  const input = el("input", { type: "text", placeholder: "New subject, e.g. Statistics", maxlength: "40", "aria-label": "New subject", enterkeyhint: "done" });
+  const form = el("form", { class: "addrow", onsubmit: async (ev) => {
     ev.preventDefault();
     const n = input.value.trim();
     if (!n) return;
@@ -608,8 +624,9 @@ async function viewSubjects() {
       await api(`/subjects/${encodeURIComponent(n)}/terms`, { method: "POST", headers: jsonH, body: JSON.stringify({ add: [] }) });
       location.hash = `#/subject/${encodeURIComponent(n)}`;
     } catch (e) { toast(e.message); }
-  } }, el("label", {}, el("span", { class: "lab" }, "New subject"), input), el("button", { class: "btn soft", type: "submit" }, "Add subject"));
-  render(menuBar("Subjects"), list, form);
+  } }, input, el("button", { class: "add-btn", type: "submit", "aria-label": "Add subject" }, el("span", { class: "plus", "aria-hidden": "true" })));
+  render(menuBar("Subjects"), list, el("h2", { class: "day" }, "Add a subject"), form);
+  api("/jobs").then(updateMac).catch(() => updateMac(null));
   try {
     const d = await api("/subjects");
     list.replaceChildren(...(d.subjects.length ? d.subjects.map((x) => el("a", { class: "card", href: `#/subject/${encodeURIComponent(x.name)}` },
@@ -617,7 +634,7 @@ async function viewSubjects() {
       el("div", { class: "job-main" }, el("p", { class: "title" }, x.name),
         el("p", { class: "subj-meta" }, [`${x.lectures} lecture${x.lectures === 1 ? "" : "s"}`, x.terms ? `${x.terms} terms` : null, x.slides ? `${x.slides} slide file${x.slides === 1 ? "" : "s"}` : null].filter(Boolean).join("  \u00b7  "))),
       el("span", { class: "chev-r", "aria-hidden": "true" })))
-      : [el("p", { class: "empty" }, "Subjects appear when you name your lectures. Add one below to attach slides first.")]));
+      : [el("p", { class: "empty" }, "Subjects appear when you name your lectures. Add one below to attach slides before the first lecture.")]));
   } catch (e) { list.replaceChildren(offlineNote(e)); }
 }
 async function viewSubject(name) {
@@ -634,14 +651,13 @@ async function viewSubject(name) {
   }
   function draw(d, jobs) {
     const termInput = el("input", { type: "text", placeholder: "Add a name or term", maxlength: "60", "aria-label": "Add a term" });
-    const termForm = el("form", { onsubmit: async (ev) => {
+    const termForm = el("form", { class: "addrow inset", onsubmit: async (ev) => {
       ev.preventDefault();
       const t = termInput.value.trim();
       if (!t) return;
       try { await api(`/subjects/${enc}/terms`, { method: "POST", headers: jsonH, body: JSON.stringify({ add: [t] }) }); load(); } catch (e) { toast(e.message); }
-    } }, termInput);
+    } }, termInput, el("button", { class: "add-btn", type: "submit", "aria-label": "Add term" }, el("span", { class: "plus", "aria-hidden": "true" })));
     const terms = el("div", { class: "panel" },
-      el("h3", {}, "Terms"),
       el("p", { class: "hint" }, "Words your Mac should recognise in this subject. Built from your slides; add or remove freely."),
       d.terms.length ? el("div", { class: "chips" }, [...d.terms.slice(0, showAll ? 999 : 12).map((t) => el("button", { class: "chip", "aria-label": `Remove ${t}`, onclick: async () => {
         try { await api(`/subjects/${enc}/terms`, { method: "POST", headers: jsonH, body: JSON.stringify({ remove: [t] }) }); load(); } catch (e) { toast(e.message); }
@@ -661,16 +677,19 @@ async function viewSubject(name) {
       } catch (e) { toast(e.message, 4000); }
     });
     const slides = el("div", { class: "panel" },
-      el("h3", {}, "Slides"),
-      d.slides.length ? d.slides.map((x) => el("div", { class: "row" }, el("span", {}, x.name, " ", el("span", { class: "subj-meta" }, mb(x.size))),
+      d.slides.length ? d.slides.map((x) => el("div", { class: "row slide-row" },
+        el("span", { class: "pdf-ico", "aria-hidden": "true" }, "PDF"),
+        el("div", { class: "job-main" }, el("p", { class: "slide-name" }, x.name), el("p", { class: "subj-meta" }, mb(x.size))),
         el("button", { class: "chip", "aria-label": `Remove ${x.name}`, onclick: async () => {
           if (!confirm(`Remove ${x.name}?`)) return;
           try { await api(`/subjects/${enc}/slides/${x.id}`, { method: "DELETE" }); load(); } catch (e) { toast(e.message); }
         } }, "Remove"))) : el("p", { class: "hint" }, "Add the lecture slides as a PDF and your Mac turns them into terms for better transcripts."),
       d.pending ? el("p", { class: "hint" }, "Your Mac is reading the slides\u2026") : null,
       el("label", { class: "btn soft wide", for: "slides-file" }, "Add slides (PDF)"), pick);
-    render(bar(name, null, "#/subjects"), terms, slides,
-      jobs.length ? el("h2", { class: "day" }, "Lectures") : null, ...jobs.map(jobCard));
+    render(bar(name, null, "#/subjects"),
+      el("h2", { class: "day" }, `Terms${d.terms.length ? " \u00b7 " + d.terms.length : ""}`), terms,
+      el("h2", { class: "day" }, "Slides"), slides,
+      jobs.length ? el("h2", { class: "day" }, "Lectures") : null, ...jobs.map((j) => jobCard(j, true)));
   }
   load();
 }
@@ -930,8 +949,8 @@ async function viewJob(id, tab = "transcript") {
   }
 }
 function facts(j) {
-  return el("p", { class: "meta" }, [j.subject, shortDate(j.date), j.source === "call" ? "online" : "in the room", dur(j.duration_s),
-    j.took_s ? `transcribed in ${dur(j.took_s)}` : null, j.polish === "done" ? "polished" : null].filter(Boolean).join("  \u00b7  "));
+  return el("p", { class: "meta" }, [j.subject, shortDate(j.date), timeOf(j), dur(j.duration_s), j.source === "call" ? "online call" : null]
+    .filter(Boolean).join("  \u00b7  "));
 }
 function drawWaiting(j) {
   const parts = [bar(titleOf(j), trashBtn(j)), facts(j)];
