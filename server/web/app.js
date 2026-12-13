@@ -1035,7 +1035,7 @@ function transcript(md, marks = []) {
     if (!text) continue;
     any = true;
     const t0 = +m[1].slice(0, 2) * 3600 + +m[1].slice(3, 5) * 60 + +m[1].slice(6, 8);
-    const marked = marks.some((x) => x >= t0 && x < t0 + 60);
+    const marked = marks.some((x) => x >= t0 && x < t0 + 30);
     const row = el("div", { class: "min" + (marked ? " marked" : ""), "data-t": String(t0) }, el("time", {}, m[1].replace(/^00:/, "")), el("p", {}, text));
     box.append(row);
   }

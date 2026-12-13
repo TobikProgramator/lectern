@@ -5,8 +5,9 @@ import unicodedata
 from pathlib import Path
 
 import mlx_whisper
+import numpy as np
 
-from .audio import SR, energy, load_wav
+from .audio import SR, frame_db, is_speech, load_wav
 
 MODELS = {
     "turbo": "mlx-community/whisper-large-v3-turbo",  # fast, about 1.6 GB
@@ -43,6 +44,7 @@ def _norm(text: str) -> str:
 def _clean(segments: list[dict], audio=None) -> list[dict]:
     """Drops low-confidence sentences from silence, looping repetition and identical consecutive sentences."""
     out, last = [], ""
+    floor = float(np.percentile(frame_db(audio), 10)) if audio is not None and len(audio) > SR else None
     for sg in segments:
         txt = _norm(sg["text"])
         if not txt:
@@ -51,10 +53,9 @@ def _clean(segments: list[dict], audio=None) -> list[dict]:
             continue
         if sg["compression_ratio"] > 2.4:  # repeating over and over
             continue
-        if audio is not None:  # a sentence from a stretch without speech (just noise or silence) is invented
+        if floor is not None:  # a sentence from a stretch without speech (just noise or silence) is invented
             seg = audio[int(sg["start"] * SR): int(sg["end"] * SR) + 1]
-            peak, share = energy(seg) if len(seg) >= 2400 else (0.0, 1.0)
-            if peak < -42 or share < 0.05:
+            if len(seg) >= 2400 and not is_speech(frame_db(seg), floor, margin=7.0):
                 continue
         if txt.startswith(HALLUCINATION_PREFIXES) and len(txt.split()) <= 5:
             continue

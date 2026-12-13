@@ -22,13 +22,13 @@ def markdown(segments: list[dict], meta: dict, offset_s: float = 0) -> str:
     body, minute, paragraph, last = [], -1, [], ""
     for s in segments:
         t = offset_s + s["start"]
-        m = int(t // 60)
+        m = int(t // 30)  # a timestamp every 30 seconds
         if m != minute:
             if paragraph:
                 text = tidy_after(last, " ".join(paragraph))
                 body.append(text)
                 last, paragraph = text, []
-            body.append(f"\n[{_hms(m * 60)}]")
+            body.append(f"\n[{_hms(m * 30)}]")
             minute = m
         paragraph.append(s["text"])
     if paragraph:

@@ -13,6 +13,8 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
+
 from . import audio, correct, glossary
 from .glossary import HOME
 from .transcribe import transcribe
@@ -70,20 +72,24 @@ def live_pass(api, job: dict, cfg: dict, terms: list[str] | None) -> None:
 
     with tempfile.TemporaryDirectory(prefix="lectern-live-") as tmp:
         try:
-            wav = audio.prepare(st["file"], Path(tmp) / "window.wav", "live", start=start, timeout=60)
+            raw = audio.prepare(st["file"], Path(tmp) / "raw.wav", "gate", start=start, timeout=60)
         except SystemExit:
             post([])
             return
-        duration = wav.stat().st_size / (audio.SR * 2)
+        duration = raw.stat().st_size / (audio.SR * 2)
         if duration < MIN_WINDOW:
             post([], upto=start)
             return
-        peak, share = audio.energy(audio.load_wav(wav))
-        if peak < -42 or share < 0.04:  # silence: don't transcribe (Whisper would invent text), don't let the window grow
+        db = audio.frame_db(audio.load_wav(raw))
+        # running noise floor of this recording (the quietest stretch seen so far), so speech is judged against the
+        # room, not against a fixed level
+        st["floor"] = min(st.get("floor", 0.0), float(np.percentile(db, 10)))
+        if not audio.is_speech(db, st["floor"]):  # silence: don't transcribe (Whisper would invent text)
             st["end"] = start + max(0.0, duration - 0.6)
             st["prev"] = []
             post([], upto=st["end"])
             return
+        wav = audio.prepare(st["file"], Path(tmp) / "window.wav", "live", start=start, timeout=60)
         r = transcribe(wav, cfg.get("live_model") or cfg["model"], None, language=cfg.get("language"))  # live_model: a faster model just for the preview
 
     segs = [{"start": start + s["start"], "end": start + s["end"], "text": s["text"]} for s in r["segments"] if s["text"]]

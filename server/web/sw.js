@@ -1,5 +1,5 @@
 // Offline support for the app shell only; data (api/) always comes from the network.
-const CACHE = "lectern-v21";
+const CACHE = "lectern-v22";
 const SHELL = ["/lectern/", "/lectern/app.css", "/lectern/app.js", "/lectern/particles.js", "/lectern/manifest.webmanifest", "/lectern/icon-192.png", "/lectern/icon-180.png", "/lectern/icon-512.png", "/lectern/icon-maskable.png"];
 self.addEventListener("install", (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener("activate", (e) => {

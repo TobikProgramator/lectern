@@ -11,8 +11,10 @@ import numpy as np
 PROFILES = {
     "none": None,  # only convert to 16 kHz mono
     "basic": "highpass=f=80,lowpass=f=7600,loudnorm=I=-18:TP=-2:LRA=11",  # speech band + loudness normalisation
-    # live preview: no loudnorm, it would amplify silence into "speech" and Whisper would invent text
-    "live": "highpass=f=80,lowpass=f=7600",
+    # live preview: dynamic normalisation with a capped gain, so quiet (distant) speech reaches Whisper at a usable level
+    # without blowing silence up into "speech"; silence itself is caught by the relative gate before Whisper runs
+    "live": "highpass=f=80,lowpass=f=7600,dynaudnorm=f=150:g=15:m=12",
+    "gate": "highpass=f=80,lowpass=f=7600",  # unprocessed levels, only for deciding whether there is speech at all
     "strong": "highpass=f=100,lowpass=f=7000,afftdn=nr=12:nf=-30:tn=1,loudnorm=I=-18:TP=-2:LRA=11",  # + FFT denoise
 }
 SR = 16000
@@ -56,6 +58,21 @@ def load_wav(path: str | Path) -> np.ndarray:
         assert w.getframerate() == SR and w.getnchannels() == 1, "expected 16 kHz mono"
         data = w.readframes(w.getnframes())
     return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def frame_db(audio: np.ndarray) -> np.ndarray:
+    """Loudness of each 30 ms frame in dBFS."""
+    n = len(audio) // 480
+    if n < 1:
+        return np.array([-120.0])
+    fr = audio[: n * 480].reshape(n, 480)
+    return 20 * np.log10(np.sqrt((fr ** 2).mean(axis=1)) + 1e-9)
+
+
+def is_speech(db: np.ndarray, floor: float, margin: float = 9.0) -> bool:
+    """Speech if the loud frames stand clearly above the recording's own noise floor. Relative on purpose: a phone on a
+    desk in a big room records quiet speech, a fixed dBFS threshold would call all of it silence."""
+    return float(np.percentile(db, 95)) >= max(floor + margin, -80.0)
 
 
 def energy(audio: np.ndarray) -> tuple[float, float]:
