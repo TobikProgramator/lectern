@@ -23,6 +23,13 @@ When the Mac is asleep, jobs wait and start when it wakes. The audio is deleted 
 - Phone check screen: server, Mac, home-screen install, microphone, screen wake lock, storage.
 - Touch-reactive particle background that stays out of the way of text and controls.
 
+## Grammar and spelling polish (optional)
+Set `"polish_model": "mlx-community/gemma-3-4b-it-qat-4bit"` in `~/.lectern/config.json` (a 3 GB download on first use,
+runs fully on your Mac). A small local language model then proofreads confirmed live sentences (the phone swaps in the
+fixed version a moment later) and, after the recording, the whole transcript (swapped in when ready). It only fixes
+spelling, diacritics, endings, punctuation and capitalisation, and every answer is sanity-checked: if the model
+rewrites too much, the original text is kept. A 4B model is a modest proofreader: it catches many slips, not all.
+
 ## Security model
 See [SECURITY.md](SECURITY.md). In short: private network only (Tailscale), owner-only access, CSRF-protected API,
 strict CSP, validated inputs, hardened ffmpeg calls.
