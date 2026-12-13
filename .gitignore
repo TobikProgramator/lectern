@@ -1,0 +1,14 @@
+# data a výstupy (testovací nahrávky, výsledky měření)
+testdata/
+porovnani/
+# prostředí
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.claude/
+# nikdy do repozitáře
+.env
+*.pem
+.lectern-owner
+config.json
