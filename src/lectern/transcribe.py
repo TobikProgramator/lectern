@@ -22,6 +22,20 @@ HALLUCINATIONS = {
     "thank you", "thanks", "thank you for watching", "thanks for watching", "bye", "bye bye", "the end", "you",
     "subtitles by", "amara org", "please subscribe",
 }
+# Primes Whisper's style: a short, well-written sentence in the language makes it write diacritics, capital letters
+# and punctuation properly. (Whisper copies the style of its prompt.)
+PRIMERS = {
+    "cs": "Dobrý den, vítejte na přednášce. Mluvíme spisovně a správně píšeme diakritiku, velká písmena i interpunkci.",
+    "en": "Welcome to the lecture. Everything is written with correct spelling, capitalization and punctuation.",
+}
+
+
+def build_prompt(language: str | None, glossary_prompt: str | None = None, context: str = "") -> str | None:
+    """Prompt for Whisper: style primer, glossary terms, then the most recent text (Whisper reads the end of it best)."""
+    parts = [PRIMERS.get(language or "", ""), glossary_prompt or "", context.strip()]
+    return " ".join(x for x in parts if x).strip()[-800:] or None
+
+
 HALLUCINATION_PREFIXES = ("titulky vytvoril", "titulky", "preklad", "subtitles by", "translated by", "subtitled by")
 
 
@@ -59,7 +73,7 @@ def _clean(segments: list[dict], audio=None) -> list[dict]:
 
 
 def transcribe(wav: str | Path, model: str = "turbo", prompt: str | None = None, hallucination_guard: bool = False,
-               language: str | None = None) -> dict:
+               language: str | None = None, words: bool = False) -> dict:
     """Returns {text, segments, took_s, duration_s, model}.
 
     `prompt` = glossary of terms, `language` = e.g. "cs" or "en" (None = auto-detect), `hallucination_guard` =
@@ -77,14 +91,17 @@ def transcribe(wav: str | Path, model: str = "turbo", prompt: str | None = None,
         no_speech_threshold=0.6,
         verbose=None,
     )
+    if hallucination_guard or words:
+        opts.update(word_timestamps=True)
     if hallucination_guard:
-        opts.update(word_timestamps=True, hallucination_silence_threshold=2.0)
+        opts.update(hallucination_silence_threshold=2.0)
     r = mlx_whisper.transcribe(audio, path_or_hf_repo=repo, **opts)
     return {
         "text": r["text"].strip(),
         "segments": _clean([{"start": s["start"], "end": s["end"], "text": s["text"].strip(),
                              "no_speech_prob": s.get("no_speech_prob", 0.0), "avg_logprob": s.get("avg_logprob", 0.0),
-                             "compression_ratio": s.get("compression_ratio", 1.0)} for s in r["segments"]], audio),
+                             "compression_ratio": s.get("compression_ratio", 1.0), "words": s.get("words", [])}
+                            for s in r["segments"]], audio),
         "took_s": time.time() - t0,
         "duration_s": len(audio) / SR,
         "model": model,

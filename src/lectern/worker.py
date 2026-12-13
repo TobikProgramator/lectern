@@ -20,7 +20,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import audio, glossary, output
+from . import audio, correct, glossary, live, output
+from .transcribe import build_prompt
 
 HOME = Path.home() / ".lectern"
 DEFAULTS = {"server": "", "model": "turbo", "profile": "basic", "language": None}
@@ -141,7 +142,10 @@ def process(api: Api, job: dict, cfg: dict) -> None:
         estimate = max(1, round(duration * 0.12 / 60))
         phase("transcribing", f"{duration / 60:.0f} min of audio, about {estimate} min" + (f", glossary {code}" if code else ""))
         from .transcribe import transcribe  # imported here: mlx loads slowly
-        r = transcribe(wav, cfg["model"], glossary.prompt_for(code) if code else None, language=cfg.get("language"))
+        language = cfg.get("language")
+        r = transcribe(wav, cfg["model"], build_prompt(language, glossary.prompt_for(code) if code else None), language=language)
+        for sg in r["segments"]:
+            sg["text"] = correct.apply_rules(sg["text"])
         phase("uploading")
         meta = {"subject": job.get("subject"), "title": job.get("title"), "date": job.get("date"),
                 "source": job.get("source"), "file": job.get("filename"), "model": r["model"],
@@ -151,7 +155,7 @@ def process(api: Api, job: dict, cfg: dict) -> None:
         api.json("POST", f"/worker/jobs/{i}/result", md.encode(), ctype="text/markdown; charset=utf-8", timeout=120,
                  query={"duration_s": round(r["duration_s"], 1), "took_s": round(r["took_s"], 1), "model": r["model"],
                         "delete_audio": 1})
-    cleanup_live(i)
+    live.cleanup(i)
     _log(f"Job {i} done: {r['duration_s'] / 60:.1f} min in {r['took_s']:.0f} s")
 
 
@@ -160,84 +164,10 @@ def _last_line(e: BaseException) -> str:
     return lines[-1] if lines else type(e).__name__
 
 
-LIVE: dict[str, dict] = {}  # state of live jobs: {id: {"file": Path, "end": seconds of confirmed text, "t": last used}}
-LIVE_MIN_WINDOW = 6.0   # don't transcribe until at least this much new audio has arrived
-LIVE_EDGE = 4.0         # the end of the window is uncertain (cut words), it is confirmed next time
-
-
-def live_pass(api: Api, job: dict, cfg: dict) -> None:
-    """Transcribes the new audio of a recording in progress and posts the text to the app.
-
-    The final transcript is made later by a full pass over the finished recording."""
-    i = job["id"]
-    received = int(job.get("received") or 0)
-    if not ID_RE.match(str(i)):
-        return
-    st = LIVE.setdefault(i, {"file": HOME / "live" / f"{i}.bin", "end": 0.0})
-    st["t"] = time.time()
-    st["file"].parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    have = st["file"].stat().st_size if st["file"].exists() else 0
-    if have > received:  # the server has less than we do (should not happen, but be safe)
-        st["file"].unlink()
-        have = 0
-        st.update(end=0.0)
-    if have < received:
-        api.download(f"/worker/jobs/{i}/audio", st["file"], start=have)
-    start = st["end"]
-
-    def post(segments, draft="", upto=None):
-        body = {"segments": segments, "draft": draft, "received": received}
-        if upto is not None:
-            body["upto"] = upto
-        api.json("POST", f"/worker/jobs/{i}/live", body)
-
-    with tempfile.TemporaryDirectory(prefix="lectern-live-") as tmp:
-        try:
-            wav = audio.prepare(st["file"], Path(tmp) / "window.wav", "live", start=start, timeout=120)
-        except SystemExit:
-            post([])
-            return
-        duration = wav.stat().st_size / (audio.SR * 2)
-        if duration < LIVE_MIN_WINDOW:
-            post([], upto=start)
-            return
-        peak, share = audio.energy(audio.load_wav(wav))
-        if peak < -42 or share < 0.06:  # silence: don't transcribe (Whisper would invent text) and don't let the window grow
-            st["end"] = start + max(0.0, duration - 1.0)
-            post([], upto=st["end"])
-            return
-        from .transcribe import transcribe
-        code = _glossary_for(job.get("subject", ""))
-        prompt = glossary.prompt_for(code) if code else None  # no previous text as a prompt: it made Whisper loop
-        r = transcribe(wav, cfg["model"], prompt, language=cfg.get("language"))
-    done, draft = [], []
-    for sg in r["segments"]:
-        if not sg["text"]:
-            continue
-        if sg["end"] <= duration - LIVE_EDGE or duration > 60:
-            done.append({"start": start + sg["start"], "text": sg["text"]})
-            st["end"] = start + sg["end"]
-        else:
-            draft.append(sg["text"])
-    post(done, " ".join(draft), st["end"])
-
-
-def cleanup_stale_live() -> None:
-    """Drops recordings in progress that nothing has touched for an hour (interrupted or deleted recordings)."""
-    for i in [i for i, st in LIVE.items() if time.time() - st.get("t", 0) > 3600]:
-        cleanup_live(i)
-
-
-def cleanup_live(job_id: str) -> None:
-    st = LIVE.pop(job_id, None)
-    if st and st["file"].exists():
-        st["file"].unlink(missing_ok=True)
-
-
 def run_round(api: Api, cfg: dict, wait: bool = False) -> int:
     """Processes everything that is waiting. Returns the number of jobs processed."""
     n = 0
-    cleanup_stale_live()
+    live.cleanup_stale()
     while True:  # with wait=True the server holds the connection until a job arrives, so work starts at once
         job = api.json("POST", "/worker/claim", b"{}", query={"wait": 25} if wait else None, timeout=45)
         if not job:
@@ -249,7 +179,7 @@ def run_round(api: Api, cfg: dict, wait: bool = False) -> int:
             return n
         if job.get("live_pass"):
             try:
-                live_pass(api, job, cfg)
+                live.live_pass(api, job, cfg, _glossary_for(job.get("subject", "")))
             except (Exception, SystemExit) as e:  # the live preview is a bonus, it must never take the worker down
                 _log(f"Live pass {job['id']} failed: {type(e).__name__}: {e}")
                 try:
@@ -263,7 +193,7 @@ def run_round(api: Api, cfg: dict, wait: bool = False) -> int:
             process(api, job, cfg)
         except (Exception, SystemExit) as e:  # noqa: BLE001 - report the error to the app so the user sees it
             _log(f"Job {job['id']} failed: {type(e).__name__}: {e}")
-            cleanup_live(job["id"])
+            live.cleanup(job["id"])
             message = (f"The recording could not be read. Is it damaged or an unsupported file type? ({_last_line(e)})"
                        if isinstance(e, SystemExit) and "ffmpeg" in str(e) else f"{type(e).__name__}: {e}")
             try:

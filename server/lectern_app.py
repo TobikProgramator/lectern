@@ -36,6 +36,7 @@ CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script
 _LOCK = threading.RLock()
 _CLAIM = threading.Lock()         # only one worker at a time picks a job
 _WAKE = threading.Condition()     # wakes a waiting worker as soon as there is something to transcribe
+_LIVE_COND = threading.Condition()  # wakes a viewer waiting for new live text
 _JOBLOCKS: dict[str, threading.Lock] = {}
 
 
@@ -377,7 +378,7 @@ def _live_read(i: str) -> dict:
     try:
         return json.loads(_live_file(i).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"segments": [], "draft": "", "upto": 0, "at": 0}
+        return {"segments": [], "draft": "", "upto": 0, "at": 0, "rev": 0}
 
 
 def _claim_live() -> dict | None:
@@ -484,13 +485,18 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
         return _send(h, 200, f.read_bytes(), "text/markdown; charset=utf-8")
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/live", rest)) and method == "GET":
         one(mm.group(1))
-        lv = _live_read(mm.group(1))
-        try:
-            since = max(0, int((q.get("since") or ["0"])[0]))
-        except ValueError:
-            since = 0
+        since = max(0, int(_num((q.get("since") or ["0"])[0])))
+        client_rev = int(_num((q.get("rev") or ["-1"])[0], -1))
+        end = time.time() + min(_num((q.get("wait") or ["0"])[0]), 25.0)  # long poll: answer as soon as something changed
+        while True:
+            lv = _live_read(mm.group(1))
+            if lv.get("rev", 0) != client_rev or time.time() >= end:
+                break
+            with _LIVE_COND:
+                _LIVE_COND.wait(timeout=min(2.0, max(0.05, end - time.time())))
         return _send(h, 200, {"segments": lv["segments"][since:], "count": len(lv["segments"]), "draft": lv["draft"],
-                              "upto": lv["upto"], "at": lv["at"], "now": int(time.time()), "worker_seen": _worker_seen()})
+                              "upto": lv["upto"], "at": lv["at"], "rev": lv.get("rev", 0), "now": int(time.time()),
+                              "worker_seen": _worker_seen()})
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/meta", rest)) and method == "POST":
         b = _json_body(h)
         with _joblock(mm.group(1)):
@@ -516,11 +522,14 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
             lv["draft"] = str(b.get("draft", ""))[:3000]
             lv["upto"] = _num(b.get("upto"), lv["upto"])
             lv["at"] = int(time.time())
+            lv["rev"] = int(lv.get("rev", 0)) + 1
             _need_space(1 << 20)
             _atomic(_live_file(i), json.dumps(lv, ensure_ascii=False, allow_nan=False).encode("utf-8"))
             m["live_received"] = int(_num(b.get("received"), m.get("live_received", 0)))
             m["live_lease"] = 0
             _save(m)
+        with _LIVE_COND:
+            _LIVE_COND.notify_all()
         return _send(h, 200, {"ok": True})
     if mm := re.fullmatch(r"jobs/([0-9a-f]{32})/notes", rest):
         i = mm.group(1)

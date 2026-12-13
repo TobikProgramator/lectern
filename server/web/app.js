@@ -117,10 +117,17 @@ const DB = (() => {
 })();
 
 // ---------- live upload and transcript preview ----------
-// While recording, finished chunks are sent to the server continuously; the Mac transcribes them and the text
-// shows in a panel. If the connection drops, the recording keeps saving on the phone and catches up afterwards.
-const LV = { jobId: null, off: 0, p: null, again: false, err: null, segs: [], n: 0, draft: "", seen: 0, now: 0, at: 0, timer: null };
-function lvReset() { Object.assign(LV, { jobId: null, off: 0, p: null, again: false, err: null, segs: [], n: 0, draft: "", seen: 0, now: 0, at: 0 }); clearInterval(LV.timer); }
+// While recording, finished 1 s chunks are sent to the server at once; the Mac transcribes them and the text flows into
+// a panel word by word. If the connection drops, the recording keeps saving on the phone and catches up afterwards.
+const LV = { jobId: null, off: 0, p: null, again: false, err: null, text: "", n: 0, draft: "", rev: -1, seen: 0, now: 0,
+  run: false, mem: new Blob([]), memStart: 0, prevDraft: [] };
+function lvReset() {
+  Object.assign(LV, { jobId: null, off: 0, p: null, again: false, err: null, text: "", n: 0, draft: "", rev: -1, seen: 0, now: 0,
+    run: false, mem: new Blob([]), memStart: 0, prevDraft: [] });
+}
+// New audio goes into memory first (so uploading never has to re-read everything from IndexedDB) and is dropped from
+// memory once the server confirms it. IndexedDB keeps its own copy for safety.
+function lvAdd(blob) { LV.mem = new Blob([LV.mem, blob]); lvPump(); }
 function lvPump() {
   if (LV.p) { LV.again = true; return LV.p; }
   LV.p = (async () => {
@@ -134,16 +141,23 @@ function lvPump() {
           LV.jobId = j.id; LV.off = j.received || 0; R.rec.jobId = j.id;
           await DB.put(R.rec);
         }
-        const all = new Blob(await DB.blobs(R.rec.id));
-        while (LV.off < all.size) {
+        if (LV.off < LV.memStart) await lvReload();
+        while (LV.off < LV.memStart + LV.mem.size) {
+          const from = LV.off - LV.memStart;
           try {
             const r = await api(`/jobs/${LV.jobId}/chunk?offset=${LV.off}`,
-              { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: all.slice(LV.off, LV.off + CHUNK) });
+              { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: LV.mem.slice(from, from + CHUNK) });
             LV.off = r.received;
           } catch (e) {
-            if (e.status === 409 && e.body && typeof e.body.received === "number") { LV.off = e.body.received; continue; }
+            if (e.status === 409 && e.body && typeof e.body.received === "number") {
+              LV.off = e.body.received;
+              if (LV.off < LV.memStart) await lvReload();
+              continue;
+            }
             throw e;
           }
+          const drop = LV.off - LV.memStart;
+          if (drop > 0) { LV.mem = LV.mem.slice(drop); LV.memStart = LV.off; }
         }
         LV.err = null;
       } while (LV.again);
@@ -152,30 +166,44 @@ function lvPump() {
   })();
   return LV.p;
 }
-async function lvPoll() {
-  if (!LV.jobId || R.state === "idle") return;
-  try {
-    const d = await api(`/jobs/${LV.jobId}/live?since=${LV.n}`);
-    LV.segs.push(...d.segments); LV.n = d.count; LV.draft = d.draft; LV.seen = d.worker_seen; LV.now = d.now; LV.at = d.at;
-  } catch { /* lvRender shows the state based on LV.err */ }
-  lvRender();
+async function lvReload() {  // rare: the server is behind what we dropped from memory, so rebuild it from the saved copy
+  await R.chain;
+  LV.mem = new Blob(await DB.blobs(R.rec.id)); LV.memStart = 0;
+}
+// Long poll: the server answers the moment the Mac posts new text, so text appears as soon as it exists.
+async function lvLoop() {
+  if (LV.run) return;
+  LV.run = true;
+  while (LV.run && R.state !== "idle") {
+    if (!LV.jobId) { await sleep(300); continue; }
+    try {
+      const d = await api(`/jobs/${LV.jobId}/live?since=${LV.n}&rev=${LV.rev}&wait=20`);
+      if (d.segments.length) LV.text += (LV.text ? " " : "") + d.segments.map((x) => x.text).join(" ");
+      LV.n = d.count; LV.draft = d.draft; LV.rev = d.rev; LV.seen = d.worker_seen; LV.now = d.now;
+      lvRender();
+    } catch { lvRender(); await sleep(1500); }
+  }
+  LV.run = false;
 }
 function lvStatus() {
   if (LV.err) return "Connection lost. Saving on the phone, it will catch up.";
   if (!LV.jobId) return "Connecting\u2026";
   if (LV.now && LV.now - LV.seen > 90) return "Your Mac is asleep. Live text resumes when it wakes; the full transcript arrives after the recording.";
-  if (!LV.segs.length && !LV.draft) return elapsed() < 25000 ? "Waiting for the first words\u2026" : "No speech to transcribe yet.";
-  return "Your Mac is transcribing, a few seconds behind.";
+  if (!LV.text && !LV.draft) return elapsed() < 20000 ? "Listening\u2026" : "No speech to transcribe yet.";
+  return "Live";
 }
-function hms(sec) { const s = Math.floor(sec), m = Math.floor(s / 60); return m >= 60 ? `${Math.floor(m / 60)}:${pad(m % 60)}:${pad(s % 60)}` : `${pad(m)}:${pad(s % 60)}`; }
 function lvRender() {
   const body = document.getElementById("live-body"), st = document.getElementById("live-s");
   if (!body) return;
   st.textContent = lvStatus();
   const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 40;  // only follow if you are reading the newest text
-  const rows = LV.segs.slice(-60).map((x) => el("div", { class: "lv" }, el("time", {}, hms(x.start)), el("p", {}, x.text)));
-  if (LV.draft) rows.push(el("div", { class: "lv draft" }, el("time", {}, "\u2026"), el("p", {}, LV.draft)));
-  body.replaceChildren(...rows);
+  const draft = LV.draft ? LV.draft.split(/\s+/) : [];
+  let common = 0;  // words that did not change since the last render stay still; changed or new words fade in
+  while (common < draft.length && common < LV.prevDraft.length && draft[common] === LV.prevDraft[common]) common++;
+  LV.prevDraft = draft;
+  const p = el("p", { class: "lv-text" }, el("span", { class: "lv-done" }, LV.text));
+  draft.forEach((w, i) => p.append(" ", el("span", { class: "lv-draft" + (i >= common ? " w-new" : "") }, w)));
+  body.replaceChildren(p);
   if (stick) body.scrollTop = body.scrollHeight;
 }
 function liveBox() {
@@ -219,17 +247,19 @@ async function recStart() {
   R.rec = { id, mime: R.mr.mimeType || mime || "audio/mp4", started: Date.now(), dur: 0, done: false };
   await DB.put(R.rec);
   navigator.storage?.persist?.().catch(() => {});
-  lvReset(); lvPump(); LV.timer = setInterval(lvPoll, 3000);
+  lvReset(); lvPump();
   R.chain = Promise.resolve();
   R.mr.ondataavailable = (e) => {
     if (!e.data?.size) return;
-    R.chain = R.chain.then(() => DB.add(id, e.data)).then(() => { R.rec.dur = Math.round(elapsed() / 1000); return DB.put(R.rec); }).then(() => { lvPump(); })
+    lvAdd(e.data);
+    R.chain = R.chain.then(() => DB.add(id, e.data)).then(() => { R.rec.dur = Math.round(elapsed() / 1000); return DB.put(R.rec); })
       .catch(() => toast("Can't save on the phone. Is the storage full?", 6000));
   };
   R.mr.onerror = () => recStop("Recording stopped unexpectedly. What was recorded is saved.");
   R.stream.getAudioTracks()[0].onended = () => { if (R.state !== "idle") recStop("The microphone was interrupted (a call, or leaving the app). What was recorded is saved."); };
-  R.mr.start(5000);
+  R.mr.start(1000);
   R.acc = 0; R.since = performance.now(); R.state = "rec";
+  lvLoop();
   try {
     R.ac = new (window.AudioContext || window.webkitAudioContext)();
     R.an = R.ac.createAnalyser(); R.an.fftSize = 1024;
@@ -269,7 +299,7 @@ async function recStop(msg) {
   rec.done = true; rec.dur = Math.round(R.acc / 1000);
   await DB.put(rec);
   if (msg) toast(msg, 6000);
-  clearInterval(LV.timer);
+  LV.run = false;
   if (await lvFinish(rec)) return;
   await openRecording(rec);
 }
@@ -347,7 +377,7 @@ function drawHero() {
         : el("button", { class: "btn key", onclick: recResume }, el("span", { class: "i-play", "aria-hidden": "true" }), "Resume"),
       el("button", { class: "btn stop", onclick: () => confirm("Stop recording and prepare it for sending?") && recStop() },
         el("span", { class: "i-stop", "aria-hidden": "true" }), "Stop")),
-    el("p", { class: "hint" }, "Keep the app open and the screen on. The recording is saved on your phone and sent to your Mac as you go."),
+    el("p", { class: "hint" }, "Keep the app open and the screen on. The recording is saved on your phone and sent to your Mac as you speak."),
     liveBox(),
     anchor);
   lvRender();

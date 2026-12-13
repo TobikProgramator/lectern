@@ -13,7 +13,10 @@ When the Mac is asleep, jobs wait and start when it wakes. The audio is deleted 
 
 ## Features
 - Installable PWA: record in the app (saved to the phone as you go, pause/resume) or add a file; chunked, resumable upload.
-- Live transcript while you record, produced by your Mac a few seconds behind the speaker.
+- Real-time transcript while you record: your Mac transcribes about once a second, text flows in word by word and
+  settles as sentences are confirmed (about 1-2 s behind the speaker).
+- Corrections before anything is shown: your own rules in `~/.lectern/corrections.txt` (`wrong => right`) and snapping of
+  unsure words to the subject glossary.
 - Transcript with timestamps, one-tap copy with a ready-made prompt for your notes assistant, and a Notes tab to keep the result.
 - Per-subject glossaries (built from slide PDFs) passed to Whisper as a prompt for better terminology.
 - `lectern compare`: measures the word error rate of model and audio-filter settings on *your* recordings, so you tune with data.

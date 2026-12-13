@@ -4,8 +4,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import audio, glossary, output
-from .transcribe import MODELS, transcribe
+from . import audio, correct, glossary, output
+from .transcribe import MODELS, build_prompt, transcribe
 
 
 def _log(*a):
@@ -18,16 +18,18 @@ def _config_language() -> str | None:
 
 
 def cmd_transcribe(a):
-    prompt = a.prompt or (glossary.prompt_for(a.glossary) if a.glossary else None)
+    language = a.language or _config_language()
+    prompt = a.prompt or build_prompt(language, glossary.prompt_for(a.glossary) if a.glossary else None)
     src = Path(a.file)
     if not src.exists():
         raise SystemExit(f"File does not exist: {src}")
-    language = a.language or _config_language()
     with tempfile.TemporaryDirectory() as tmp:
         _log(f"Preparing audio (profile {a.profile}) ...")
         wav = audio.prepare(src, Path(tmp) / "audio.wav", a.profile, a.start, a.duration)
         _log(f"Transcribing (model {a.model}{', with glossary' if prompt else ''}) ...")
         r = transcribe(wav, a.model, prompt, a.hallucination_guard, language)
+    for sg in r["segments"]:
+        sg["text"] = correct.apply_rules(sg["text"])
     meta = {
         "subject": a.subject or a.glossary, "date": a.date, "source": a.source, "file": src.name,
         "model": r["model"], "audio_profile": a.profile, "glossary": a.glossary,
