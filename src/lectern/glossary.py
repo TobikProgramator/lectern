@@ -89,6 +89,24 @@ def load(code: str) -> list[str]:
     return [r.strip() for r in p.read_text(encoding="utf-8").splitlines() if r.strip()]
 
 
+TERMS_FILE = HOME / "terms.txt"
+
+
+def personal_terms() -> list[str]:
+    """Your own vocabulary (names, brands, jargon), one per line in ~/.lectern/terms.txt. Given to Whisper and to the
+    polish model for every recording, so that names are spelled right and misheard sounds map to the right name."""
+    try:
+        lines = TERMS_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return [t.strip() for t in lines if t.strip() and not t.lstrip().startswith("#")]
+
+
+def terms_prompt() -> str:
+    terms = personal_terms()
+    return ("Names and terms: " + ", ".join(terms) + ".") if terms else ""
+
+
 def prompt_for(code: str) -> str:
     """Prompt for Whisper: a short sentence plus the terms, cut to PROMPT_MAX_CHARS (the most important terms come first)."""
     out = f"Lecture on {code}. Terms: "

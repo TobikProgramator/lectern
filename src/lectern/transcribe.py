@@ -22,17 +22,12 @@ HALLUCINATIONS = {
     "thank you", "thanks", "thank you for watching", "thanks for watching", "bye", "bye bye", "the end", "you",
     "subtitles by", "amara org", "please subscribe",
 }
-# Primes Whisper's style: a short, well-written sentence in the language makes it write diacritics, capital letters
-# and punctuation properly. (Whisper copies the style of its prompt.)
-PRIMERS = {
-    "cs": "Dobrý den, vítejte na přednášce. Mluvíme spisovně a správně píšeme diakritiku, velká písmena i interpunkci.",
-    "en": "Welcome to the lecture. Everything is written with correct spelling, capitalization and punctuation.",
-}
-
-
 def build_prompt(language: str | None, glossary_prompt: str | None = None, context: str = "") -> str | None:
-    """Prompt for Whisper: style primer, glossary terms, then the most recent text (Whisper reads the end of it best)."""
-    parts = [PRIMERS.get(language or "", ""), glossary_prompt or "", context.strip()]
+    """Prompt for Whisper: your personal names and terms, the subject glossary, then the most recent text.
+
+    (A "style primer" sentence was tried and removed: in a test it made large-v3 write "Cloud" instead of "Claude".)"""
+    from .glossary import terms_prompt
+    parts = [terms_prompt(), glossary_prompt or "", context.strip()]
     return " ".join(x for x in parts if x).strip()[-800:] or None
 
 

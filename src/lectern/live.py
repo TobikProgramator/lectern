@@ -31,12 +31,13 @@ def _key(text: str) -> str:
     return re.sub(r"\W+", "", correct._strip(text))
 
 
-def _fix(text: str, terms: list[str] | None) -> str:
-    """Corrections before anything is shown: glossary snapping (strict, there are no word probabilities here), then your rules."""
+def _fix(text: str, terms: list[str] | None, prev: str = "") -> str:
+    """Corrections before anything is shown: glossary snapping (strict, there are no word probabilities here), your rules,
+    then capitalisation that fits what came before."""
     if terms:
         words = [{"text": w, "p": 0.5} for w in text.split()]
         text = " ".join(w["text"] for w in correct.correct_words(words, terms, min_ratio=0.86))
-    return correct.apply_rules(text)
+    return correct.tidy_after(prev, correct.apply_rules(text))
 
 
 def live_pass(api, job: dict, cfg: dict, code: str | None) -> None:
@@ -89,7 +90,7 @@ def live_pass(api, job: dict, cfg: dict, code: str | None) -> None:
                 terms = glossary.load(code)
             except SystemExit:
                 terms = None
-        r = transcribe(wav, cfg["model"], None, language=cfg.get("language"))
+        r = transcribe(wav, cfg.get("live_model") or cfg["model"], None, language=cfg.get("language"))  # live_model: a faster model just for the preview
 
     segs = [{"start": start + s["start"], "end": start + s["end"], "text": s["text"]} for s in r["segments"] if s["text"]]
     k = 0
@@ -104,13 +105,23 @@ def live_pass(api, job: dict, cfg: dict, code: str | None) -> None:
     out = []
     if confirmed:
         st["end"] = confirmed[-1]["end"]
-        out = [{"start": sg["start"], "text": _fix(sg["text"], terms)} for sg in confirmed]
-    answer = post(out, _fix(" ".join(sg["text"] for sg in rest), terms), st["end"])
+        prev = st.get("last", "")
+        for sg in confirmed:
+            prev = _fix(sg["text"], terms, prev)
+            out.append({"start": sg["start"], "text": prev})
+        st["last"] = prev
+    answer = post(out, _fix(" ".join(sg["text"] for sg in rest), terms, st.get("last", "")), st["end"])
     if POLISHER and out and isinstance(answer, dict) and isinstance(answer.get("count"), int):
         base = answer["count"] - len(out)  # index of the first new sentence on the server
         for n, sg in enumerate(out):
-            _POLISH_Q.put((api, i, base + n, sg["text"], st.get("last", "")))
-            st["last"] = sg["text"]
+            before = (st.get("tail", "") + " " + " ".join(x["text"] for x in out[:n])).strip()
+            _POLISH_Q.put((api, i, base + n, sg["text"], before[-450:], _topic(st)))
+        st["tail"] = (st.get("tail", "") + " " + " ".join(x["text"] for x in out)).strip()[-450:]
+
+
+def _topic(st: dict) -> str:
+    known = glossary.personal_terms()
+    return ("Known names: " + ", ".join(known)) if known else ""
 
 
 def active() -> bool:
@@ -125,9 +136,9 @@ def start_polisher(polisher) -> None:
 
     def run():
         while True:
-            api, job_id, idx, text, context = _POLISH_Q.get()
+            api, job_id, idx, text, context, topic = _POLISH_Q.get()
             try:
-                fixed = polisher.polish(text, context)
+                fixed = polisher.polish(text, context, topic)
                 if fixed != text:
                     api.json("POST", f"/worker/jobs/{job_id}/live", {"edits": [{"i": idx, "text": fixed}], "edits_only": True})
             except Exception:  # polishing is a bonus

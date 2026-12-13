@@ -4,7 +4,7 @@ Runs as a daemon (launchd, `lectern worker`): it holds a long-lived connection t
 moment a recording arrives, as long as the Mac is awake. One instance at a time (lock); the Mac is only kept awake
 (`caffeinate`) while a transcription runs. Settings: ~/.lectern/config.json
   {"server": "https://<your-host>/lectern/api", "model": "turbo", "profile": "basic", "language": "en",
-   "polish_model": "mlx-community/gemma-3-4b-it-qat-4bit"}      <- optional grammar/spelling polish, see polish.py
+   "polish_model": "mlx-community/gemma-3-4b-it-qat-4bit", "live_model": "turbo"}   <- optional
 (the server can also be set with the LECTERN_SERVER environment variable)
 """
 import fcntl
@@ -26,7 +26,7 @@ from . import audio, correct, glossary, live, output
 from .transcribe import build_prompt
 
 HOME = Path.home() / ".lectern"
-DEFAULTS = {"server": "", "model": "turbo", "profile": "basic", "language": None, "polish_model": None}
+DEFAULTS = {"server": "", "model": "turbo", "profile": "basic", "language": None, "polish_model": None, "final_model": None, "live_model": None}
 ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
 EXT_RE = re.compile(r"^[a-z0-9]{1,5}\Z")
 MAX_JSON = 2 * 1024 ** 2       # a server response longer than this is suspicious
@@ -145,7 +145,8 @@ def process(api: Api, job: dict, cfg: dict) -> None:
         phase("transcribing", f"{duration / 60:.0f} min of audio, about {estimate} min" + (f", glossary {code}" if code else ""))
         from .transcribe import transcribe  # imported here: mlx loads slowly
         language = cfg.get("language")
-        r = transcribe(wav, cfg["model"], build_prompt(language, glossary.prompt_for(code) if code else None), language=language)
+        # the final pass may use a bigger, slower model than the live preview (e.g. large-v3 is clearly better for Czech)
+        r = transcribe(wav, cfg.get("final_model") or cfg["model"], build_prompt(language, glossary.prompt_for(code) if code else None), language=language)
         for sg in r["segments"]:
             sg["text"] = correct.apply_rules(sg["text"])
         phase("uploading")
@@ -168,12 +169,26 @@ def polish_final(api: Api, job_id: str, segments: list[dict], meta: dict) -> Non
     awake = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())]) if sys.platform == "darwin" else None
     try:
         api.json("POST", f"/worker/jobs/{job_id}/polish", {"state": "working"})
-        out, prev = [], ""
+        full = " ".join(sg["text"] for sg in segments)
+        topic = live.POLISHER.topic(full)  # what the lecture is about: context for every block below
+        known = glossary.personal_terms()
+        if known:
+            topic = (topic + " | " if topic else "") + "Known names: " + ", ".join(known)
+        # blocks of a few sentences (not single sentences): the model needs surrounding text to fix endings and misheard words
+        blocks, cur = [], []
         for sg in segments:
+            cur.append(sg)
+            if sum(len(x["text"]) for x in cur) > 320:
+                blocks.append(cur)
+                cur = []
+        if cur:
+            blocks.append(cur)
+        out, prev = [], ""
+        for blk in blocks:
             while live.active():  # a recording in progress comes first
                 time.sleep(1)
-            text = live.POLISHER.polish(sg["text"], prev)
-            out.append({**sg, "text": text})
+            text = live.POLISHER.polish(" ".join(x["text"] for x in blk), prev, topic)
+            out.append({"start": blk[0]["start"], "end": blk[-1]["end"], "text": text})  # one entry per block, timestamp of its start
             prev = text
         md = output.markdown(out, {**meta, "polished": "yes"})
         api.json("POST", f"/worker/jobs/{job_id}/transcript", md.encode(), ctype="text/markdown; charset=utf-8", timeout=120)

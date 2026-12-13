@@ -47,6 +47,47 @@ def glossary_words(terms: list[str]) -> list[str]:
     return [t for t in terms if " " not in t and len(t) >= 3]
 
 
+# Whisper splits speech into segments and sometimes starts one with a lower-case letter after a full stop ("... model. ale tak")
+# or with a capital after a comma ("..., Tak tomu"). These words are never capitalised mid-sentence.
+LOWER_WORDS = {
+    "a", "ale", "že", "aby", "tak", "takže", "protože", "který", "která", "které", "jak", "kde", "když", "potom", "tedy", "ještě",
+    "to", "ten", "ta", "si", "se", "je", "jsem", "jsou", "by", "bude", "ne", "ano", "nebo", "tomu", "jenže", "až", "než", "jako",
+    "kdy", "co", "proč", "tam", "tady", "už", "jen", "také", "taky", "pak", "teď", "takhle", "vlastně", "prostě",
+    "and", "but", "so", "that", "because", "which", "when", "where", "then", "or", "as", "if", "the", "is", "it", "we", "you",
+}
+_LOW = "a-záčďéěíňóřšťúůýž"
+_UP = "A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ"
+_SENTENCE_END = re.compile(rf"([.!?\u2026])(\s+)([{_LOW}])")
+_AFTER_COMMA = re.compile(rf"([,;:])(\s+)([{_UP}])([{_LOW}]*)")
+
+
+def tidy(text: str) -> str:
+    """Fixes capitalisation at sentence and segment boundaries: a letter after . ! ? is capitalised, a function word
+    that was capitalised after a comma is lower-cased. Names and abbreviations are left alone."""
+    text = _SENTENCE_END.sub(lambda m: m.group(1) + m.group(2) + m.group(3).upper(), text)
+
+    def low(m):
+        word = m.group(3) + m.group(4)
+        return m.group(1) + m.group(2) + (word.lower() if word.lower() in LOWER_WORDS and len(word) > 1 else word)
+
+    return _AFTER_COMMA.sub(low, text)
+
+
+def tidy_after(prev: str, text: str) -> str:
+    """Tidies `text` knowing what came right before it (the end of the previous sentence or segment)."""
+    text = text.strip()
+    if not text:
+        return text
+    p = prev.rstrip()
+    if p and p[-1] in ".!?\u2026":
+        text = text[0].upper() + text[1:]
+    elif p and p[-1] in ",;:" and text[0].isupper():
+        first = re.match(rf"[{_UP}][{_LOW}]*", text)
+        if first and first.group(0).lower() in LOWER_WORDS and len(first.group(0)) > 1:
+            text = text[0].lower() + text[1:]
+    return tidy(text)
+
+
 def snap(word: str, prob: float, candidates: list[str], min_ratio: float = 0.8) -> str:
     """Replaces an unsure word by a glossary term it almost matches. Confident words are never touched."""
     core = word.strip(".,;:!?()\"'")

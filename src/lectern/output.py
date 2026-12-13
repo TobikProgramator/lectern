@@ -2,6 +2,8 @@
 from datetime import date
 from pathlib import Path
 
+from .correct import tidy_after
+
 
 def _hms(sec: float) -> str:
     sec = int(sec)
@@ -17,19 +19,20 @@ def markdown(segments: list[dict], meta: dict, offset_s: float = 0) -> str:
     header += ["---", "", f"# {title}", "",
                "> Automatic transcript (Whisper). It may contain errors, especially in technical terms and numbers. "
                "When turning it into notes, mark unclear passages with [?] and do not add anything from your own knowledge.", ""]
-    body, minute, paragraph = [], -1, []
+    body, minute, paragraph, last = [], -1, [], ""
     for s in segments:
         t = offset_s + s["start"]
         m = int(t // 60)
         if m != minute:
             if paragraph:
-                body.append(" ".join(paragraph))
-                paragraph = []
+                text = tidy_after(last, " ".join(paragraph))
+                body.append(text)
+                last, paragraph = text, []
             body.append(f"\n[{_hms(m * 60)}]")
             minute = m
         paragraph.append(s["text"])
     if paragraph:
-        body.append(" ".join(paragraph))
+        body.append(tidy_after(last, " ".join(paragraph)))
     return "\n".join(header + body) + "\n"
 
 

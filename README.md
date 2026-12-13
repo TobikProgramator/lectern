@@ -23,6 +23,12 @@ When the Mac is asleep, jobs wait and start when it wakes. The audio is deleted 
 - Phone check screen: server, Mac, home-screen install, microphone, screen wake lock, storage.
 - Touch-reactive particle background that stays out of the way of text and controls.
 
+## Your own vocabulary
+Put names, brands and jargon you use (one per line) in `~/.lectern/terms.txt`. They are given to Whisper for every
+recording (so it spells them right) and to the polish model. Models: `"model"` is used for everything; set `"live_model"`
+(e.g. `"turbo"`) to use a faster model for the live preview only. `large-v3` is clearly more accurate for Czech but about
+3x slower per live pass.
+
 ## Grammar and spelling polish (optional)
 Set `"polish_model": "mlx-community/gemma-3-4b-it-qat-4bit"` in `~/.lectern/config.json` (a 3 GB download on first use,
 runs fully on your Mac). A small local language model then proofreads confirmed live sentences (the phone swaps in the
