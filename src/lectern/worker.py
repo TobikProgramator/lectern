@@ -120,6 +120,44 @@ def _glossary_for(subject: str) -> str | None:
     return None
 
 
+def _terms_for(job: dict) -> list[str]:
+    """Glossary terms for a job: the subject's terms from the app (built from slides, edited on the phone) plus a local glossary."""
+    terms = [str(t) for t in (job.get("subject_terms") or [])]
+    code = _glossary_for(job.get("subject", ""))
+    if code:
+        try:
+            terms += [t for t in glossary.load(code) if t not in terms]
+        except SystemExit:
+            pass
+    return terms
+
+
+def handle_slides(api: Api, task: dict) -> None:
+    """Builds glossary terms from slides uploaded in the app and posts them back (the phone shows them in the subject)."""
+    subject = task.get("subject", "")
+    done, terms = [], []
+    with tempfile.TemporaryDirectory(prefix="lectern-slides-") as tmp:
+        files = []
+        for sl in task.get("slides", []):
+            sid = str(sl.get("id", ""))
+            if not re.fullmatch(r"[0-9a-f]{12}", sid):
+                continue
+            dst = Path(tmp) / f"{sid}.pdf"
+            try:
+                api.download(f"/worker/subjects/{urllib.parse.quote(subject, safe='')}/slides/{sid}", dst)
+                files.append(dst)
+            except OSError:
+                pass
+            done.append(sid)
+        if files:
+            try:
+                terms = glossary.extract(files, 40)
+            except Exception as e:  # noqa: BLE001 - a broken PDF must not stop the worker
+                _log(f"Slides for {subject}: {type(e).__name__}: {e}")
+    api.json("POST", f"/worker/subjects/{urllib.parse.quote(subject, safe='')}/terms", {"terms": terms, "done": done})
+    _log(f"Subject {subject}: {len(terms)} terms from {len(done)} slide file(s).")
+
+
 def process(api: Api, job: dict, cfg: dict) -> None:
     i = job["id"]
     if not ID_RE.match(str(i)):
@@ -140,19 +178,19 @@ def process(api: Api, job: dict, cfg: dict) -> None:
         phase("preparing", f"profile {cfg['profile']}")
         wav = audio.prepare(src, Path(tmp) / "audio.wav", cfg["profile"], timeout=3600)
         duration = wav.stat().st_size / (audio.SR * 2)
-        code = _glossary_for(job.get("subject", ""))
+        terms = _terms_for(job)
         estimate = max(1, round(duration * 0.12 / 60))
-        phase("transcribing", f"{duration / 60:.0f} min of audio, about {estimate} min" + (f", glossary {code}" if code else ""))
+        phase("transcribing", f"{duration / 60:.0f} min of audio, about {estimate} min" + (f", {len(terms)} glossary terms" if terms else ""))
         from .transcribe import transcribe  # imported here: mlx loads slowly
         language = cfg.get("language")
         # the final pass may use a bigger, slower model than the live preview (e.g. large-v3 is clearly better for Czech)
-        r = transcribe(wav, cfg.get("final_model") or cfg["model"], build_prompt(language, glossary.prompt_for(code) if code else None), language=language)
+        r = transcribe(wav, cfg.get("final_model") or cfg["model"], build_prompt(language, glossary.prompt_from(job.get("subject") or "", terms) if terms else None), language=language)
         for sg in r["segments"]:
             sg["text"] = correct.apply_rules(sg["text"])
         phase("uploading")
         meta = {"subject": job.get("subject"), "title": job.get("title"), "date": job.get("date"),
                 "source": job.get("source"), "file": job.get("filename"), "model": r["model"],
-                "audio_profile": cfg["profile"], "glossary": code, "duration_min": round(r["duration_s"] / 60, 1),
+                "audio_profile": cfg["profile"], "glossary": (job.get("subject") if terms else None), "duration_min": round(r["duration_s"] / 60, 1),
                 "transcribed": output.today()}
         md = output.markdown(r["segments"], meta)
         api.json("POST", f"/worker/jobs/{i}/result", md.encode(), ctype="text/markdown; charset=utf-8", timeout=120,
@@ -219,12 +257,18 @@ def run_round(api: Api, cfg: dict, wait: bool = False) -> int:
             return n
         if not isinstance(job, dict):
             raise ValueError("the server sent an unexpected job shape")
+        if job.get("task") == "slides":
+            try:
+                handle_slides(api, job)
+            except (OSError, ValueError) as e:
+                _log(f"Slides task failed: {e}")
+            continue
         if not ID_RE.match(str(job.get("id", ""))):
             _log("The server sent a job with an invalid id, ignoring it.")
             return n
         if job.get("live_pass"):
             try:
-                live.live_pass(api, job, cfg, _glossary_for(job.get("subject", "")))
+                live.live_pass(api, job, cfg, _terms_for(job))
             except (Exception, SystemExit) as e:  # the live preview is a bonus, it must never take the worker down
                 _log(f"Live pass {job['id']} failed: {type(e).__name__}: {e}")
                 try:

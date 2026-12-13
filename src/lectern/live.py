@@ -40,7 +40,7 @@ def _fix(text: str, terms: list[str] | None, prev: str = "") -> str:
     return correct.tidy_after(prev, correct.apply_rules(text))
 
 
-def live_pass(api, job: dict, cfg: dict, code: str | None) -> None:
+def live_pass(api, job: dict, cfg: dict, terms: list[str] | None) -> None:
     """One pass over the newest audio of a recording in progress; posts confirmed text and the draft to the server.
 
     Speed matters more than polish here: no prompt and no word timestamps (together they made a pass about four
@@ -84,12 +84,6 @@ def live_pass(api, job: dict, cfg: dict, code: str | None) -> None:
             st["prev"] = []
             post([], upto=st["end"])
             return
-        terms = None
-        if code:
-            try:
-                terms = glossary.load(code)
-            except SystemExit:
-                terms = None
         r = transcribe(wav, cfg.get("live_model") or cfg["model"], None, language=cfg.get("language"))  # live_model: a faster model just for the preview
 
     segs = [{"start": start + s["start"], "end": start + s["end"], "text": s["text"]} for s in r["segments"] if s["text"]]
@@ -115,13 +109,13 @@ def live_pass(api, job: dict, cfg: dict, code: str | None) -> None:
         base = answer["count"] - len(out)  # index of the first new sentence on the server
         for n, sg in enumerate(out):
             before = (st.get("tail", "") + " " + " ".join(x["text"] for x in out[:n])).strip()
-            _POLISH_Q.put((api, i, base + n, sg["text"], before[-450:], _topic(st)))
+            _POLISH_Q.put((api, i, base + n, sg["text"], before[-450:], _topic(terms)))
         st["tail"] = (st.get("tail", "") + " " + " ".join(x["text"] for x in out)).strip()[-450:]
 
 
-def _topic(st: dict) -> str:
-    known = glossary.personal_terms()
-    return ("Known names: " + ", ".join(known)) if known else ""
+def _topic(terms: list[str] | None) -> str:
+    known = list(dict.fromkeys(glossary.personal_terms() + list(terms or [])))[:40]
+    return ("Known names and terms: " + ", ".join(known)) if known else ""
 
 
 def active() -> bool:

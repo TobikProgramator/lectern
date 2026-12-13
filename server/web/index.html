@@ -19,7 +19,11 @@
 <body>
 <canvas id="fx" aria-hidden="true"></canvas>
 <main id="app"><p class="empty">Loading…</p></main>
-<button id="fab" hidden aria-label="Start recording"><span class="dot"></span></button>
+<nav id="dock" hidden aria-label="Main">
+  <a class="dock-item" id="dock-lectures" href="#/"><span class="dock-ico ico-list" aria-hidden="true"></span><span>Lectures</span></a>
+  <button id="fab" aria-label="Start recording"><span class="dot"></span></button>
+  <a class="dock-item" id="dock-subjects" href="#/subjects"><span class="dock-ico ico-grid" aria-hidden="true"></span><span>Subjects</span></a>
+</nav>
 <a id="recpill" href="#/" hidden aria-label="Back to the recording"><span class="beacon"></span><span>00:00</span></a>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="/lectern/particles.js" defer></script>

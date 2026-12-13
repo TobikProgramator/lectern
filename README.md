@@ -21,6 +21,10 @@ When the Mac is asleep, jobs wait and start when it wakes. The audio is deleted 
 - Per-subject glossaries (built from slide PDFs) passed to Whisper as a prompt for better terminology.
 - `lectern compare`: measures the word error rate of model and audio-filter settings on *your* recordings, so you tune with data.
 - Phone check screen: server, Mac, home-screen install, microphone, screen wake lock, storage.
+- Search across lectures, transcripts, notes and subjects (diacritics-insensitive, jumps to the match with the words highlighted).
+- Subjects: attach slide PDFs, your Mac extracts glossary terms from them (editable on the phone) and uses them for better transcripts.
+- Mark moments while recording ("this will be on the exam"); they show as flags in the transcript.
+- Live transcript as message bubbles, words appearing one by one.
 - Touch-reactive particle background that stays out of the way of text and controls.
 
 ## Your own vocabulary

@@ -108,9 +108,13 @@ def terms_prompt() -> str:
 
 
 def prompt_for(code: str) -> str:
+    return prompt_from(code, load(code))
+
+
+def prompt_from(label: str, terms: list[str]) -> str:
     """Prompt for Whisper: a short sentence plus the terms, cut to PROMPT_MAX_CHARS (the most important terms come first)."""
-    out = f"Lecture on {code}. Terms: "
-    for i, t in enumerate(load(code)):
+    out = f"Lecture on {label}. Terms: "
+    for i, t in enumerate(terms):
         piece = (", " if i else "") + t
         if len(out) + len(piece) + 1 > PROMPT_MAX_CHARS:
             break

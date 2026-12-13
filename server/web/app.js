@@ -84,9 +84,9 @@ function offlineNote(e) {
   return el("p", { class: "notice" }, e.status === 403 ? e.message : "Can't reach the server right now. Is Tailscale on in your phone?");
 }
 // Top bar shared by every screen: round back button, centred title, optional round action on the right.
-function bar(title, right) {
+function bar(title, right, backHref = "#/") {
   return el("header", { class: "topbar" },
-    el("a", { class: "round", href: "#/", "aria-label": "Back" }, el("span", { class: "chev", "aria-hidden": "true" })),
+    el("a", { class: "round", href: backHref, "aria-label": "Back" }, el("span", { class: "chev", "aria-hidden": "true" })),
     el("h1", { class: "topbar-title" }, title),
     right || el("span", { class: "round-spacer", "aria-hidden": "true" }));
 }
@@ -127,10 +127,10 @@ const DB = (() => {
 // While recording, finished 1 s chunks are sent to the server at once; the Mac transcribes them and the text flows into
 // a panel word by word. If the connection drops, the recording keeps saving on the phone and catches up afterwards.
 const LV = { jobId: null, off: 0, p: null, again: false, err: null, segs: [], draft: "", rev: -1, seen: 0, now: 0,
-  run: false, mem: new Blob([]), memStart: 0, prevDraft: [] };
+  run: false, mem: new Blob([]), memStart: 0, prevDraft: [], bs: [], marks: [], ticking: false };
 function lvReset() {
   Object.assign(LV, { jobId: null, off: 0, p: null, again: false, err: null, segs: [], draft: "", rev: -1, seen: 0, now: 0,
-    run: false, mem: new Blob([]), memStart: 0, prevDraft: [], words: [], shown: 0, nodes: [], ticking: false });
+    run: false, mem: new Blob([]), memStart: 0, prevDraft: [], bs: [], marks: [], ticking: false });
 }
 // New audio goes into memory first (so uploading never has to re-read everything from IndexedDB) and is dropped from
 // memory once the server confirms it. IndexedDB keeps its own copy for safety.
@@ -147,6 +147,7 @@ function lvPump() {
               subject: localStorage.getItem("lecternLastSubject") || "", fingerprint: "rec:" + R.rec.id }) });
           LV.jobId = j.id; LV.off = j.received || 0; R.rec.jobId = j.id;
           await DB.put(R.rec);
+          lvFlushMarks();
         }
         if (LV.off < LV.memStart) await lvReload();
         while (LV.off < LV.memStart + LV.mem.size) {
@@ -192,6 +193,7 @@ async function lvLoop() {
   }
   LV.run = false;
 }
+function hms(sec) { const s = Math.floor(sec), m = Math.floor(s / 60); return m >= 60 ? `${Math.floor(m / 60)}:${pad(m % 60)}:${pad(s % 60)}` : `${pad(m)}:${pad(s % 60)}`; }
 function lvStatus() {
   if (LV.err) return "Connection lost. Saving on the phone, it will catch up.";
   if (!LV.jobId) return "Connecting\u2026";
@@ -199,46 +201,46 @@ function lvStatus() {
   if (!LV.segs.length && !LV.draft) return elapsed() < 20000 ? "Listening\u2026" : "No speech to transcribe yet.";
   return "Live";
 }
-// Words are revealed one after another at a calm, steady pace (faster only when a long backlog builds up), instead of a
-// whole sentence appearing at once. Words that were already shown can still change silently when the Mac corrects them.
-LV.words = []; LV.shown = 0; LV.nodes = []; LV.ticking = false;
-function lvTarget() {
-  const done = LV.segs.join(" ").split(/\s+/).filter(Boolean), draft = LV.draft.split(/\s+/).filter(Boolean);
-  LV.words = done.map((t) => ({ t, draft: false })).concat(draft.map((t) => ({ t, draft: true })));
+// Every confirmed sentence is a message bubble; the sentence still being worked on is a muted bubble at the end. Words
+// appear one at a time inside the bubble (calm pace, faster only when a backlog builds up). Words that are already visible
+// can still change silently when the Mac corrects them.
+function lvBubbleEl(b) {
+  const e = el("div", { class: "bubble" + (b.draft ? " draft" : "") });
+  return e;
 }
-function lvPara() {
+function lvDraw(b) {  // silent update of what a bubble already shows
+  if (!b.el) return;
+  b.el.classList.toggle("draft", b.draft);
+  const shown = b.words.slice(0, b.shown), spans = b.el.children;
+  let same = spans.length === shown.length;
+  for (let i = 0; same && i < shown.length; i++) if (spans[i].textContent !== shown[i]) same = false;
+  if (same) return;
+  b.el.replaceChildren(...shown.flatMap((w, i) => (i ? [" ", el("span", {}, w)] : [el("span", {}, w)])));
+}
+function lvBox() {
   const body = document.getElementById("live-body");
   if (!body) return null;
-  let p = body.querySelector(".lv-text");
-  if (!p) { p = el("p", { class: "lv-text" }); body.replaceChildren(p); LV.nodes = []; }
-  if (LV.nodes.length && !p.contains(LV.nodes[0])) LV.nodes = [];  // the panel was rebuilt (pause/resume): restore what was shown
-  if (!LV.nodes.length && LV.shown) for (let i = 0; i < Math.min(LV.shown, LV.words.length); i++) lvAppend(p, i, false);
-  return p;
-}
-function lvAppend(p, i, animate) {
-  const w = LV.words[i];
-  const n = el("span", { class: (w.draft ? "lv-draft" : "lv-done") + (animate ? " w-new" : "") }, w.t);
-  if (LV.nodes.length) p.append(" ");
-  p.append(n);
-  LV.nodes.push(n);
-}
-function lvSync(p) {  // silent corrections of words that are already visible
-  for (let i = 0; i < LV.nodes.length; i++) {
-    const w = LV.words[i], n = LV.nodes[i];
-    if (!w) { n.remove(); LV.nodes.length = i; LV.shown = Math.min(LV.shown, i); break; }
-    if (n.textContent !== w.t) n.textContent = w.t;
-    const cls = w.draft ? "lv-draft" : "lv-done";
-    if (!n.classList.contains(cls)) { n.classList.remove("lv-draft", "lv-done"); n.classList.add(cls); }
+  let box = body.querySelector(".bubbles");
+  if (!box) { box = el("div", { class: "bubbles" }); body.replaceChildren(box); }
+  if (LV.bs.length && LV.bs.some((b) => b.el && !box.contains(b.el))) {  // the panel was rebuilt (pause/resume): restore what was shown
+    for (const b of LV.bs) { b.el = null; }
+    for (const b of LV.bs) if (b.shown) { b.el = lvBubbleEl(b); box.append(b.el); lvDraw(b); }
   }
+  return box;
 }
 function lvTick() {
-  const body = document.getElementById("live-body"), p = lvPara();
-  if (!p || R.state === "idle") { LV.ticking = false; return; }
-  lvSync(p);
-  const backlog = LV.words.length - LV.shown;
-  if (backlog <= 0) { LV.ticking = false; return; }
+  const box = lvBox(), body = document.getElementById("live-body");
+  if (!box || R.state === "idle") { LV.ticking = false; return; }
+  for (const b of LV.bs) lvDraw(b);
+  const next = LV.bs.find((b) => b.shown < b.words.length);
+  if (!next) { LV.ticking = false; return; }
+  const backlog = LV.bs.reduce((n, b) => n + Math.max(0, b.words.length - b.shown), 0);
   const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 40;  // only follow if you are reading the newest text
-  lvAppend(p, LV.shown, true); LV.shown++;  // always exactly one word at a time
+  if (!next.el) { next.el = lvBubbleEl(next); box.append(next.el); }
+  const sp = el("span", { class: "w-new" }, next.words[next.shown]);
+  if (next.shown) next.el.append(" ");
+  next.el.append(sp);
+  next.shown++;
   if (stick) body.scrollTop = body.scrollHeight;
   // Pace: spread the waiting words over about 2.6 s (so they finish about when the next batch arrives), never faster
   // than 14 words/s and never slower than 3/s; a big backlog is caught up at the maximum pace.
@@ -248,10 +250,36 @@ function lvRender() {
   const st = document.getElementById("live-s");
   if (!st) return;
   st.textContent = lvStatus();
-  lvTarget();
-  const p = lvPara();
-  if (p) lvSync(p);
-  if (!LV.ticking && LV.words.length > LV.shown) { LV.ticking = true; lvTick(); }
+  const targets = LV.segs.filter(Boolean).map((t) => ({ t, draft: false }));
+  if (LV.draft.trim()) targets.push({ t: LV.draft, draft: true });
+  lvBox();
+  targets.forEach((tg, i) => {
+    const b = LV.bs[i] || (LV.bs[i] = { words: [], shown: 0, el: null, draft: false });
+    b.words = tg.t.split(/\s+/).filter(Boolean);
+    b.draft = tg.draft;
+    if (b.shown > b.words.length) b.shown = b.words.length;
+  });
+  while (LV.bs.length > targets.length) { const b = LV.bs.pop(); b.el?.remove(); }
+  for (const b of LV.bs) lvDraw(b);
+  if (!LV.ticking && LV.bs.some((b) => b.shown < b.words.length)) { LV.ticking = true; lvTick(); }
+}
+// A flag the user taps during the lecture ("this will be on the exam"). Sent to the server as seconds into the audio.
+async function lvFlushMarks() {
+  if (!LV.jobId) return;
+  const un = LV.marks.filter((m) => !m.sent);
+  if (!un.length) return;
+  try {
+    await api(`/jobs/${LV.jobId}/marks`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ marks: un.map((m) => m.t) }) });
+    un.forEach((m) => { m.sent = true; });
+  } catch { /* retried on the next mark and at the end */ }
+}
+function lvMark() {
+  if (R.state === "idle") return;
+  const t = Math.round(elapsed() / 100) / 10;
+  LV.marks.push({ t, sent: false });
+  toast(`Marked ${hms(t)}`, 1500);
+  document.querySelector(".bubbles")?.append(el("div", { class: "mark-chip" }, `Marked ${hms(t)}`));
+  lvFlushMarks();
 }
 function liveBox() {
   return el("section", { class: "livebox", "aria-label": "Live transcript" },
@@ -267,6 +295,7 @@ async function lvFinish(rec) {
     await sleep(1200 * (i + 1));
   }
   if (!LV.jobId || LV.off < total) return false;
+  await lvFlushMarks();
   try { await api(`/jobs/${LV.jobId}/finish`, { method: "POST" }); } catch { return false; }
   const id = LV.jobId;
   await DB.del(rec.id).catch(() => {});
@@ -391,8 +420,16 @@ addEventListener("beforeunload", (e) => { if (R.state !== "idle") e.preventDefau
 
 // ---------- home screen ----------
 let heroBox, listBox, macBtn;
-const fab = document.getElementById("fab");
+const dock = document.getElementById("dock"), fab = document.getElementById("fab");
 fab.addEventListener("click", recStart);
+function setDock(active) {  // "lectures" | "subjects" | null (hidden); it is also hidden while recording
+  dock.hidden = !active || R.state !== "idle";
+  document.getElementById("dock-lectures").classList.toggle("active", active === "lectures");
+  document.getElementById("dock-subjects").classList.toggle("active", active === "subjects");
+}
+// iPhone only: translucent "glass" on the floating layers (dock, menu, toasts). `?glass` previews it elsewhere.
+const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+if (IOS || /[?&]glass\b/.test(location.search)) document.documentElement.classList.add("glass");
 function toggleMenu() {
   const open = document.getElementById("menu");
   if (open) { open.remove(); return; }
@@ -408,14 +445,17 @@ async function viewHome() {
   listBox = el("section", { class: "recent", "aria-label": "Lectures" });
   macBtn = el("button", { class: "round", "aria-label": "Mac status", onclick: () => toast(macBtn.dataset.text || "Checking\u2026") }, el("span", { class: "pip" }));
   const menuBtn = el("button", { class: "round", "aria-label": "Menu", onclick: toggleMenu }, el("span", { class: "burger", "aria-hidden": "true" }));
-  render(el("header", { class: "topbar" }, menuBtn, el("h1", { class: "topbar-title" }, "Lectern"), macBtn), heroBox, listBox);
+  searchQ = "";
+  const searchBar = el("div", { class: "searchbar" }, el("span", { class: "search-ico", "aria-hidden": "true" }),
+    el("input", { type: "search", placeholder: "Search lectures, notes, subjects", "aria-label": "Search", enterkeyhint: "search", autocomplete: "off", oninput: onSearch }));
+  render(el("header", { class: "topbar" }, menuBtn, el("h1", { class: "topbar-title" }, "Lectern"), macBtn), searchBar, heroBox, listBox);
   drawHero();
   await refreshList();
   poll(refreshList, 5000);
 }
 function drawHero() {
   if (!heroBox || !heroBox.isConnected) return;
-  fab.hidden = R.state !== "idle";
+  setDock("lectures");
   if (R.state === "idle") {
     heroBox.hidden = true; heroBox.replaceChildren();
     FX.focus(null);
@@ -429,13 +469,14 @@ function drawHero() {
     el("p", { class: "state" }, el("span", { class: "beacon" }), rec ? "Recording" : "Paused"),
     el("p", { class: "timer", id: "timer", role: "timer" }, clock(elapsed())),
     el("div", { class: "meter", "aria-hidden": "true" }, el("span", { id: "lvl" })),
+    liveBox(),
     el("div", { class: "controls" },
       rec ? el("button", { class: "btn soft", onclick: recPause }, el("span", { class: "i-pause", "aria-hidden": "true" }), "Pause")
         : el("button", { class: "btn key", onclick: recResume }, el("span", { class: "i-play", "aria-hidden": "true" }), "Resume"),
+      el("button", { class: "btn soft", onclick: lvMark, "aria-label": "Mark this moment" }, el("span", { class: "i-flag", "aria-hidden": "true" }), "Mark"),
       el("button", { class: "btn stop", onclick: () => confirm("Stop recording and prepare it for sending?") && recStop() },
         el("span", { class: "i-stop", "aria-hidden": "true" }), "Stop")),
-    el("p", { class: "hint" }, "Keep the app open and the screen on. The recording is saved on your phone and sent to your Mac as you speak."),
-    liveBox(),
+    el("p", { class: "hint" }, "Keep the app open and the screen on. Saved on your phone and sent to your Mac as you speak."),
     anchor);
   lvRender();
   FX.focus(anchor);
@@ -465,6 +506,7 @@ async function refreshList() {
   const d = data.now - data.worker_seen, on = !!data.worker_seen && d < 90;
   macBtn.firstChild.className = "pip" + (on ? " on" : "");
   macBtn.dataset.text = !data.worker_seen ? "Mac not connected yet" : on ? "Mac connected" : `Mac last seen ${ago(d)}`;
+  if (searchQ.length >= 2) return;  // search results are on screen, don't replace them
   const kids = [];
   if (upload) kids.push(el("a", { class: "notice", href: "#/add" }, `Sending ${upload.name}\u2026 ${Math.floor((100 * upload.sent) / upload.size)}%`));
   for (const r of unsent) {
@@ -483,6 +525,154 @@ async function refreshList() {
     kids.push(jobCard(j));
   }
   listBox.replaceChildren(...kids);
+}
+
+// ---------- search ----------
+let searchQ = "", searchT = null, FIND = null;
+function fold(s) {  // lower case without diacritics, one output char per input char (positions map back to the original)
+  return Array.from(s, (c) => c.normalize("NFD").replace(/\p{M}/gu, "").slice(0, 1).toLowerCase() || c.toLowerCase()).join("");
+}
+function foldWords(q) { return fold(q).split(/\s+/).filter(Boolean).slice(0, 6); }
+function highlightText(text, words) {
+  const f = fold(text), ranges = [];
+  for (const w of words) { let i = 0; while ((i = f.indexOf(w, i)) >= 0) { ranges.push([i, i + w.length]); i += w.length; } }
+  ranges.sort((a, b) => a[0] - b[0]);
+  const frag = document.createDocumentFragment();
+  let pos = 0;
+  for (const [a, b] of ranges) {
+    if (b <= pos) continue;
+    const from = Math.max(a, pos);
+    if (from > pos) frag.append(text.slice(pos, from));
+    frag.append(el("mark", {}, text.slice(from, b)));
+    pos = b;
+  }
+  frag.append(text.slice(pos));
+  return frag;
+}
+function highlightIn(root, words) {  // wraps matches in <mark> inside the text nodes of root
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const n of nodes) {
+    const f = fold(n.nodeValue);
+    if (words.some((w) => f.includes(w))) n.replaceWith(highlightText(n.nodeValue, words));
+  }
+}
+function onSearch(ev) {
+  searchQ = ev.target.value.trim();
+  clearTimeout(searchT);
+  searchT = setTimeout(runSearch, 220);
+}
+async function runSearch() {
+  if (!listBox || !listBox.isConnected) return;
+  if (searchQ.length < 2) { refreshList(); return; }
+  const q = searchQ;
+  try {
+    const [r, subs] = await Promise.all([api(`/search?q=${encodeURIComponent(q)}`), api("/subjects")]);
+    if (q !== searchQ) return;
+    const words = foldWords(q), kids = [];
+    const hitSubs = subs.subjects.filter((x) => words.every((w) => fold(x.name).includes(w)));
+    if (hitSubs.length) {
+      kids.push(el("h2", { class: "day" }, "Subjects"), el("div", { class: "chips" }, hitSubs.map((x) => el("a", { class: "chip", href: `#/subject/${encodeURIComponent(x.name)}` }, highlightText(x.name, words)))));
+    }
+    if (r.results.length) kids.push(el("h2", { class: "day" }, "Lectures"));
+    for (const x of r.results) {
+      const open = (hit) => { FIND = { words, t: hit.t ?? null, tab: hit.where === "notes" ? "notes" : "transcript" }; };
+      kids.push(el("div", { class: "result" },
+        el("a", { href: `#/j/${x.id}`, onclick: () => open(x.hits[0]), style: null }, el("p", { class: "title" }, x.title), el("p", { class: "meta" }, [x.subject, shortDate(x.date)].filter(Boolean).join("  \u00b7  "))),
+        x.hits.map((hit) => el("a", { class: "hit", href: `#/j/${x.id}`, onclick: () => open(hit) },
+          el("span", { class: "hit-w" }, hit.where === "transcript" ? `Transcript ${hms(hit.t)}` : hit.where === "notes" ? "Notes" : "Title"),
+          el("p", { class: "hit-s" }, highlightText(hit.snippet, words))))));
+    }
+    if (!hitSubs.length && !r.results.length) kids.push(el("p", { class: "empty" }, `No matches for \u201c${q}\u201d.`));
+    listBox.replaceChildren(...kids);
+  } catch (e) { listBox.replaceChildren(offlineNote(e)); }
+}
+
+// ---------- subjects ----------
+const jsonH = { "Content-Type": "application/json" };
+function menuBar(title) {
+  const menuBtn = el("button", { class: "round", "aria-label": "Menu", onclick: toggleMenu }, el("span", { class: "burger", "aria-hidden": "true" }));
+  return el("header", { class: "topbar" }, menuBtn, el("h1", { class: "topbar-title" }, title), el("span", { class: "round-spacer", "aria-hidden": "true" }));
+}
+async function viewSubjects() {
+  FX.reading(false);
+  setDock("subjects");
+  const list = el("div");
+  const input = el("input", { type: "text", placeholder: "e.g. Statistics", maxlength: "40", "aria-label": "New subject" });
+  const form = el("form", { class: "panel", onsubmit: async (ev) => {
+    ev.preventDefault();
+    const n = input.value.trim();
+    if (!n) return;
+    try {
+      await api(`/subjects/${encodeURIComponent(n)}/terms`, { method: "POST", headers: jsonH, body: JSON.stringify({ add: [] }) });
+      location.hash = `#/subject/${encodeURIComponent(n)}`;
+    } catch (e) { toast(e.message); }
+  } }, el("label", {}, el("span", { class: "lab" }, "New subject"), input), el("button", { class: "btn soft", type: "submit" }, "Add subject"));
+  render(menuBar("Subjects"), list, form);
+  try {
+    const d = await api("/subjects");
+    list.replaceChildren(...(d.subjects.length ? d.subjects.map((x) => el("a", { class: "card", href: `#/subject/${encodeURIComponent(x.name)}` },
+      el("span", { class: "avatar", "aria-hidden": "true" }, x.name.slice(0, 1).toUpperCase()),
+      el("div", { class: "job-main" }, el("p", { class: "title" }, x.name),
+        el("p", { class: "subj-meta" }, [`${x.lectures} lecture${x.lectures === 1 ? "" : "s"}`, x.terms ? `${x.terms} terms` : null, x.slides ? `${x.slides} slide file${x.slides === 1 ? "" : "s"}` : null].filter(Boolean).join("  \u00b7  "))),
+      el("span", { class: "chev-r", "aria-hidden": "true" })))
+      : [el("p", { class: "empty" }, "Subjects appear when you name your lectures. Add one below to attach slides first.")]));
+  } catch (e) { list.replaceChildren(offlineNote(e)); }
+}
+async function viewSubject(name) {
+  FX.reading(false);
+  setDock("subjects");
+  const enc = encodeURIComponent(name);
+  let showAll = false;
+  async function load() {
+    let d, jobs;
+    try { [d, jobs] = await Promise.all([api(`/subjects/${enc}`), api("/jobs").then((r) => r.jobs.filter((j) => j.subject === name))]); }
+    catch (e) { render(bar(name, null, "#/subjects"), offlineNote(e)); return; }
+    draw(d, jobs);
+    if (d.pending) poll(async () => { const n = await api(`/subjects/${enc}`); if (!n.pending) { stopPoll(); load(); } }, 4000);
+  }
+  function draw(d, jobs) {
+    const termInput = el("input", { type: "text", placeholder: "Add a name or term", maxlength: "60", "aria-label": "Add a term" });
+    const termForm = el("form", { onsubmit: async (ev) => {
+      ev.preventDefault();
+      const t = termInput.value.trim();
+      if (!t) return;
+      try { await api(`/subjects/${enc}/terms`, { method: "POST", headers: jsonH, body: JSON.stringify({ add: [t] }) }); load(); } catch (e) { toast(e.message); }
+    } }, termInput);
+    const terms = el("div", { class: "panel" },
+      el("h3", {}, "Terms"),
+      el("p", { class: "hint" }, "Words your Mac should recognise in this subject. Built from your slides; add or remove freely."),
+      d.terms.length ? el("div", { class: "chips" }, [...d.terms.slice(0, showAll ? 999 : 12).map((t) => el("button", { class: "chip", "aria-label": `Remove ${t}`, onclick: async () => {
+        try { await api(`/subjects/${enc}/terms`, { method: "POST", headers: jsonH, body: JSON.stringify({ remove: [t] }) }); load(); } catch (e) { toast(e.message); }
+      } }, t, el("span", { class: "x", "aria-hidden": "true" }, "\u00d7"))),
+        !showAll && d.terms.length > 12 ? el("button", { class: "chip", onclick: () => { showAll = true; draw(d, jobs); } }, `+${d.terms.length - 12} more`) : null]) : null,
+      termForm);
+    const pick = el("input", { type: "file", accept: "application/pdf,.pdf", id: "slides-file" });
+    pick.addEventListener("change", async () => {
+      const f = pick.files[0];
+      if (!f) return;
+      if (f.size > 40 * 1024 * 1024) { toast("That PDF is larger than 40 MB."); return; }
+      toast("Sending slides\u2026", 2500);
+      try {
+        await api(`/subjects/${enc}/slides?name=${encodeURIComponent(f.name)}`, { method: "PUT", headers: { "Content-Type": "application/pdf" }, body: f });
+        toast("Slides sent. Your Mac will pick out the terms.");
+        load();
+      } catch (e) { toast(e.message, 4000); }
+    });
+    const slides = el("div", { class: "panel" },
+      el("h3", {}, "Slides"),
+      d.slides.length ? d.slides.map((x) => el("div", { class: "row" }, el("span", {}, x.name, " ", el("span", { class: "subj-meta" }, mb(x.size))),
+        el("button", { class: "chip", "aria-label": `Remove ${x.name}`, onclick: async () => {
+          if (!confirm(`Remove ${x.name}?`)) return;
+          try { await api(`/subjects/${enc}/slides/${x.id}`, { method: "DELETE" }); load(); } catch (e) { toast(e.message); }
+        } }, "Remove"))) : el("p", { class: "hint" }, "Add the lecture slides as a PDF and your Mac turns them into terms for better transcripts."),
+      d.pending ? el("p", { class: "hint" }, "Your Mac is reading the slides\u2026") : null,
+      el("label", { class: "btn soft wide", for: "slides-file" }, "Add slides (PDF)"), pick);
+    render(bar(name, null, "#/subjects"), terms, slides,
+      jobs.length ? el("h2", { class: "day" }, "Lectures") : null, ...jobs.map(jobCard));
+  }
+  load();
 }
 
 // ---------- add / send ----------
@@ -765,7 +955,24 @@ function tabsFor(j, md, notes, tab) {
     el("button", { role: "tab", "aria-selected": String(tab === "notes"), onclick: () => drawDone(j, md, notes, "notes") },
       "Notes", notes ? el("span", { class: "has", "aria-label": "saved" }) : null));
 }
+function marksStrip(j) {
+  if (!j.marks || !j.marks.length) return null;
+  return el("div", { class: "chips", "aria-label": "Marked moments", style: null }, j.marks.map((t) => el("button", { class: "chip mark", onclick: () => scrollToT(t) }, `\u2691 ${hms(t)}`)));
+}
+function scrollToT(t) {
+  const rows = [...document.querySelectorAll(".min[data-t]")].filter((r) => +r.dataset.t <= t);
+  (rows[rows.length - 1] || document.querySelector(".min"))?.scrollIntoView({ block: "center", behavior: "smooth" });
+}
+function applyFind() {  // coming from search: highlight the words and jump to the match
+  if (!FIND) return;
+  const f = FIND; FIND = null;
+  const root = document.querySelector(f.tab === "notes" ? ".notes" : ".reading");
+  if (root) highlightIn(root, f.words);
+  if (f.t != null) scrollToT(f.t);
+  else root?.querySelector("mark")?.scrollIntoView({ block: "center", behavior: "smooth" });
+}
 function drawDone(j, md, notes, tab) {
+  if (FIND && FIND.tab === "notes" && notes) tab = "notes";
   if (tab === "notes" && !notes) return editNotes(j, md, "");
   const name = `${(j.subject || "lecture").replace(/[^\w.-]+/g, "-")}-${j.date}`;
   const body = tab === "transcript"
@@ -773,7 +980,7 @@ function drawDone(j, md, notes, tab) {
         el("button", { class: "btn key wide", onclick: () => copy(NOTES_PROMPT + md, "Copied with the instructions. Paste it into your notes assistant.") }, "Copy for notes assistant"),
         el("button", { class: "btn soft", onclick: () => copy(md, "Transcript copied.") }, "Transcript only"),
         el("button", { class: "btn soft", onclick: () => share(md, name + "-transcript.md") }, "Share")),
-      transcript(md)]
+      marksStrip(j), transcript(md, j.marks || [])]
     : [el("div", { class: "actions" },
         el("button", { class: "btn soft", onclick: () => copy(notes, "Notes copied.") }, "Copy"),
         el("button", { class: "btn soft", onclick: () => editNotes(j, md, notes) }, "Edit")),
@@ -781,6 +988,7 @@ function drawDone(j, md, notes, tab) {
   render(bar(titleOf(j), trashBtn(j)), facts(j),
     j.polish === "working" ? el("p", { class: "hint" }, "Polishing grammar and spelling. The text updates when it's done.") : null,
     tabsFor(j, md, notes, tab), ...body);
+  applyFind();
 }
 function editNotes(j, md, notes) {
   const ta = el("textarea", { rows: 14, placeholder: "Paste the notes your assistant made from the transcript." });
@@ -798,7 +1006,7 @@ function editNotes(j, md, notes) {
     el("label", { class: "notes-edit" }, el("span", { class: "lab" }, notes ? "Edit notes" : "Notes from your assistant"), ta), save,
     notes ? null : el("p", { class: "hint gap" }, "On the Transcript tab tap Copy for notes assistant, paste it into your assistant, and copy the result back here."));
 }
-function transcript(md) {
+function transcript(md, marks = []) {
   const box = el("article", { class: "reading", "aria-label": "Transcript" });
   const body = md.replace(/^---[\s\S]*?\n---\n/, "");
   const re = /\[(\d\d:\d\d:\d\d)\]\n([^[]*)/g;
@@ -807,7 +1015,10 @@ function transcript(md) {
     const text = m[2].trim();
     if (!text) continue;
     any = true;
-    box.append(el("div", { class: "min" }, el("time", {}, m[1].replace(/^00:/, "")), el("p", {}, text)));
+    const t0 = +m[1].slice(0, 2) * 3600 + +m[1].slice(3, 5) * 60 + +m[1].slice(6, 8);
+    const marked = marks.some((x) => x >= t0 && x < t0 + 60);
+    const row = el("div", { class: "min" + (marked ? " marked" : ""), "data-t": String(t0) }, el("time", {}, m[1].replace(/^00:/, "")), el("p", {}, text));
+    box.append(row);
   }
   if (!any) box.append(el("p", {}, body.trim()));
   return box;
@@ -853,9 +1064,12 @@ function route() {
   FX.reading(false);
   window.scrollTo(0, 0);
   document.getElementById("menu")?.remove();
-  fab.hidden = true;  // only the home screen shows the record button
+  dock.hidden = true;  // the dock is shown by the screens that use it
   if (h === "#/add") return viewUpload();
   if (h === "#/check") return viewCheck();
+  if (h === "#/subjects") return viewSubjects();
+  const sj = h.match(/^#\/subject\/(.+)$/);
+  if (sj) return viewSubject(decodeURIComponent(sj[1]));
   const nm = h.match(/^#\/name\/([0-9a-f]{32})$/);
   if (nm) return viewName(nm[1]);
   const m = h.match(/^#\/j\/([0-9a-f]{32})$/);

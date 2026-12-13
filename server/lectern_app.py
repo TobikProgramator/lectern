@@ -13,9 +13,10 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 import uuid
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 BASE = Path(os.environ.get("LECTERN_DIR") or Path.home() / "lectern")
@@ -23,6 +24,8 @@ WEB = HERE / "lectern" if (HERE / "lectern").is_dir() else HERE / "web"  # insta
 MAX_FILE = 2 * 1024 ** 3          # one recording: 2 GB at most
 MAX_JOBS = 500                    # stored lectures: at most this many
 MAX_CHUNK = 16 * 1024 ** 2        # one upload chunk: 16 MB at most
+MAX_SLIDES = 40 * 1024 ** 2       # one slides PDF: 40 MB at most
+MAX_TERMS = 200                   # glossary terms per subject
 MIN_FREE = 3 * 1024 ** 3          # keep at least 3 GB of disk free
 LEASE_S = 6 * 3600                # the Mac has 6 h for a job, then it goes back to the queue
 STALE_UPLOAD_S = 3 * 86400        # an unfinished upload is deleted after 3 days
@@ -38,6 +41,7 @@ _CLAIM = threading.Lock()         # only one worker at a time picks a job
 _WAKE = threading.Condition()     # wakes a waiting worker as soon as there is something to transcribe
 _LIVE_COND = threading.Condition()  # wakes a viewer waiting for new live text
 _JOBLOCKS: dict[str, threading.Lock] = {}
+_SUBJ_LOCK = threading.RLock()
 
 
 # ---------- access ----------
@@ -123,7 +127,7 @@ def _audio(m: dict) -> Path:
 
 def _public(m: dict) -> dict:
     keep = ("id", "title", "subject", "date", "source", "filename", "size", "received", "status", "phase", "phase_text",
-            "error", "created", "updated", "started_at", "done_at", "duration_s", "took_s", "model", "audio_deleted", "live", "polish")
+            "error", "created", "updated", "started_at", "done_at", "duration_s", "took_s", "model", "audio_deleted", "live", "polish", "marks")
     return {k: m.get(k) for k in keep} | {"has_result": (_dir(m["id"]) / "transcript.md").exists(),
                                           "has_notes": (_dir(m["id"]) / "notes.md").exists()}
 
@@ -417,6 +421,9 @@ def _claim_wait(seconds: float) -> dict | None:
         m = _claim()
         if m:
             return m
+        t = _claim_task()
+        if t:
+            return t
         if time.time() >= end:
             return None
         with _WAKE:
@@ -443,6 +450,126 @@ def _claim() -> dict | None:
     return None
 
 
+# ---------- search ----------
+def _fold(s: str) -> str:
+    """Lower case without diacritics, same length as the input, so positions map back to the original text."""
+    out = []
+    for c in s:
+        d = "".join(x for x in unicodedata.normalize("NFD", c) if unicodedata.category(x) != "Mn")
+        out.append((d or c)[:1].lower() if len(d) >= 1 else c.lower())
+    return "".join(out)
+
+
+def _snippet(text: str, folded: str, words: list[str], width: int = 90) -> str:
+    pos = min((i for i in (folded.find(w) for w in words) if i >= 0), default=0)
+    a = max(0, pos - width // 3)
+    b = min(len(text), a + width)
+    return ("\u2026" if a else "") + " ".join(text[a:b].split()) + ("\u2026" if b < len(text) else "")
+
+
+def _search(query: str) -> list[dict]:
+    words = [w for w in _fold(query).split() if w][:6]
+    if not words:
+        return []
+    results = []
+    for m in _all():
+        hits = []
+        head = f"{m.get('title', '')} {m.get('subject', '')} {m.get('filename', '')}"
+        if all(w in _fold(head) for w in words):
+            hits.append({"where": "title", "snippet": head.strip()})
+        d = _dir(m["id"])
+        try:
+            tr = (d / "transcript.md").read_text(encoding="utf-8") if (d / "transcript.md").exists() else ""
+        except OSError:
+            tr = ""
+        n = 0
+        for blk in re.finditer(r"\[(\d\d):(\d\d):(\d\d)\]\n([^\[]*)", tr):
+            text = blk.group(4).strip()
+            if text and all(w in _fold(text) for w in words):
+                hits.append({"where": "transcript", "t": int(blk.group(1)) * 3600 + int(blk.group(2)) * 60 + int(blk.group(3)),
+                             "snippet": _snippet(text, _fold(text), words)})
+                n += 1
+                if n >= 3:
+                    break
+        try:
+            notes = (d / "notes.md").read_text(encoding="utf-8") if (d / "notes.md").exists() else ""
+        except OSError:
+            notes = ""
+        for line in notes.splitlines():
+            if line.strip() and all(w in _fold(line) for w in words):
+                hits.append({"where": "notes", "snippet": _snippet(line, _fold(line), words)})
+                break
+        if hits:
+            results.append({"id": m["id"], "title": m.get("title") or m.get("subject") or m.get("filename"), "subject": m.get("subject", ""),
+                            "date": m.get("date", ""), "hits": hits})
+        if len(results) >= 40:
+            break
+    return results
+
+
+# ---------- subjects: glossary terms and slides ----------
+def _subj_file() -> Path:
+    return BASE / "_subjects.json"
+
+
+def _subj_load() -> dict:
+    try:
+        d = json.loads(_subj_file().read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _subj_save(d: dict) -> None:
+    _ensure_base()
+    _atomic(_subj_file(), json.dumps(d, ensure_ascii=False).encode("utf-8"))
+
+
+def _subj_name(raw: str) -> str:
+    name = _clean_subject(unquote(raw))
+    if not name or ".." in name or name.startswith("."):
+        raise Http(400, "Invalid subject name.")
+    return name
+
+
+def _subj_terms(name: str) -> list[str]:
+    return list((_subj_load().get(name) or {}).get("terms", []))[:MAX_TERMS]
+
+
+def _slides_dir(name: str) -> Path:
+    import hashlib
+    return BASE / "_slides" / hashlib.sha1(name.encode()).hexdigest()[:16]
+
+
+def _subjects_list() -> list[dict]:
+    store = _subj_load()
+    names: dict[str, dict] = {n: {"lectures": 0, "last": ""} for n in store}
+    for m in _all():
+        n = m.get("subject") or ""
+        if n:
+            e = names.setdefault(n, {"lectures": 0, "last": ""})
+            e["lectures"] += 1
+            e["last"] = max(e["last"], m.get("date", ""))
+    out = []
+    for n, e in names.items():
+        sd = store.get(n) or {}
+        out.append({"name": n, "lectures": e["lectures"], "last": e["last"], "terms": len(sd.get("terms", [])),
+                    "slides": len(sd.get("slides", [])), "pending": len(sd.get("pending", []))})
+    return sorted(out, key=lambda x: (x["last"], x["name"]), reverse=True)
+
+
+def _claim_task() -> dict | None:
+    """Slides waiting for the Mac to extract glossary terms from them."""
+    with _SUBJ_LOCK:
+        for name, sd in _subj_load().items():
+            ids = [x for x in sd.get("pending", [])]
+            if ids:
+                slides = [{"id": x["id"], "name": x["name"]} for x in sd.get("slides", []) if x["id"] in ids]
+                if slides:
+                    return {"task": "slides", "subject": name, "slides": slides}
+    return None
+
+
 def _route(h, method: str, rest: str, q: dict) -> bool:
     def one(i):
         if not ID_RE.match(i) or not (m := _load(i)):
@@ -454,6 +581,73 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
         return _send(h, 200, {"jobs": [_public(m) for m in _all()], "worker_seen": _worker_seen(), "now": int(time.time())})
     if rest == "jobs" and method == "POST":
         return _send(h, 200, _public(_create(_json_body(h))))
+    if rest == "search" and method == "GET":
+        return _send(h, 200, {"results": _search(str((q.get("q") or [""])[0])[:100])})
+    if rest == "subjects" and method == "GET":
+        return _send(h, 200, {"subjects": _subjects_list()})
+    if (mm := re.fullmatch(r"subjects/([^/]+)", rest)) and method == "GET":
+        name = _subj_name(mm.group(1))
+        sd = _subj_load().get(name) or {}
+        return _send(h, 200, {"name": name, "terms": sd.get("terms", []), "slides": sd.get("slides", []), "pending": len(sd.get("pending", []))})
+    if (mm := re.fullmatch(r"subjects/([^/]+)/terms", rest)) and method == "POST":
+        name, b = _subj_name(mm.group(1)), _json_body(h)
+        with _SUBJ_LOCK:
+            d = _subj_load()
+            sd = d.setdefault(name, {"terms": [], "slides": [], "pending": []})
+            rm = {str(x).strip() for x in (b.get("remove") or []) if isinstance(x, str)}
+            terms = [t for t in sd.get("terms", []) if t not in rm]
+            for t in (b.get("add") or []):
+                t = str(t).strip()[:60]
+                if t and t not in terms and len(terms) < MAX_TERMS:
+                    terms.append(t)
+            sd["terms"] = terms
+            _subj_save(d)
+        return _send(h, 200, {"name": name, "terms": terms})
+    if (mm := re.fullmatch(r"subjects/([^/]+)/slides", rest)) and method == "PUT":
+        name = _subj_name(mm.group(1))
+        data = _raw_body(h, MAX_SLIDES)
+        if not data.startswith(b"%PDF"):
+            raise Http(400, "Slides must be a PDF file.")
+        _need_space(len(data))
+        sid = uuid.uuid4().hex[:12]
+        fname = os.path.basename(str((q.get("name") or ["slides.pdf"])[0]))[:80] or "slides.pdf"
+        with _SUBJ_LOCK:
+            d = _subj_load()
+            sd = d.setdefault(name, {"terms": [], "slides": [], "pending": []})
+            if len(sd["slides"]) >= 30:
+                raise Http(429, "Too many slide files for this subject.")
+            sdir = _slides_dir(name)
+            sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            (sdir / f"{sid}.pdf").write_bytes(data)
+            sd["slides"].append({"id": sid, "name": fname, "size": len(data), "added": int(time.time())})
+            sd["pending"].append(sid)
+            _subj_save(d)
+        _notify()  # wake the Mac so it builds the glossary right away
+        return _send(h, 200, {"name": name, "slides": sd["slides"]})
+    if (mm := re.fullmatch(r"subjects/([^/]+)/slides/([0-9a-f]{12})", rest)) and method == "DELETE":
+        name, sid = _subj_name(mm.group(1)), mm.group(2)
+        with _SUBJ_LOCK:
+            d = _subj_load()
+            sd = d.get(name) or {}
+            sd["slides"] = [x for x in sd.get("slides", []) if x["id"] != sid]
+            sd["pending"] = [x for x in sd.get("pending", []) if x != sid]
+            if name in d:
+                d[name] = sd
+                _subj_save(d)
+            (_slides_dir(name) / f"{sid}.pdf").unlink(missing_ok=True)
+        return _send(h, 200, {"ok": True})
+    if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/marks", rest)) and method == "POST":
+        b = _json_body(h)
+        with _joblock(mm.group(1)):
+            m = one(mm.group(1))
+            marks = [float(x) for x in m.get("marks", [])]
+            for t in (b.get("marks") if isinstance(b.get("marks"), list) else []):
+                t = _num(t, -1)
+                if t >= 0 and all(abs(t - x) > 1.0 for x in marks) and len(marks) < 300:
+                    marks.append(round(t, 1))
+            m["marks"] = sorted(marks)
+            _save(m)
+        return _send(h, 200, _public(m))
     if mm := re.fullmatch(r"jobs/([0-9a-f]{32})", rest):
         i = mm.group(1)
         if method == "GET":
@@ -562,9 +756,29 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
     # --- for the Mac (lectern worker) ---
     if rest == "worker/claim" and method == "POST":
         m = _claim_wait(_num((q.get("wait") or ["0"])[0]))
+        if m and m.get("task"):
+            return _send(h, 200, m)
         if m and m.pop("_live", False):
-            return _send(h, 200, _public(m) | {"ext": m["ext"], "live_pass": True})
-        return _send(h, 200, _public(m) | {"ext": m["ext"]}) if m else _send(h, 204)
+            return _send(h, 200, _public(m) | {"ext": m["ext"], "live_pass": True, "subject_terms": _subj_terms(m.get("subject", ""))})
+        return _send(h, 200, _public(m) | {"ext": m["ext"], "subject_terms": _subj_terms(m.get("subject", ""))}) if m else _send(h, 204)
+    if (mm := re.fullmatch(r"worker/subjects/([^/]+)/slides/([0-9a-f]{12})", rest)) and method == "GET":
+        f = _slides_dir(_subj_name(mm.group(1))) / f"{mm.group(2)}.pdf"
+        if not f.exists():
+            raise Http(404, "No such slides file.")
+        return _send(h, 200, f.read_bytes(), "application/pdf")
+    if (mm := re.fullmatch(r"worker/subjects/([^/]+)/terms", rest)) and method == "POST":
+        name, b = _subj_name(mm.group(1)), _json_body(h)
+        with _SUBJ_LOCK:
+            d = _subj_load()
+            sd = d.setdefault(name, {"terms": [], "slides": [], "pending": []})
+            for t in (b.get("terms") or []):
+                t = str(t).strip()[:60]
+                if t and t not in sd["terms"] and len(sd["terms"]) < MAX_TERMS:
+                    sd["terms"].append(t)
+            done = {x for x in (b.get("done") or []) if isinstance(x, str)}
+            sd["pending"] = [x for x in sd.get("pending", []) if x not in done]
+            _subj_save(d)
+        return _send(h, 200, {"terms": sd["terms"]})
     if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/audio", rest)) and method == "GET":
         return _stream_audio(h, one(mm.group(1)))
     if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/(progress|result|fail)", rest)) and method == "POST":
