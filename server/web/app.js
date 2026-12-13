@@ -343,30 +343,40 @@ async function openRecording(rec) {
 addEventListener("beforeunload", (e) => { if (R.state !== "idle") e.preventDefault(); });
 
 // ---------- home screen ----------
-let heroBox, listBox, macBox;
+let heroBox, listBox, macBtn;
+const fab = document.getElementById("fab");
+fab.addEventListener("click", recStart);
+function toggleMenu() {
+  const open = document.getElementById("menu");
+  if (open) { open.remove(); return; }
+  const m = el("div", { id: "menu", class: "menu-scrim", onclick: (e) => { if (e.target === m) m.remove(); } },
+    el("nav", { class: "menu", "aria-label": "Menu" },
+      el("a", { href: "#/add", onclick: () => m.remove() }, "Add a file"),
+      el("a", { href: "#/check", onclick: () => m.remove() }, "Phone check")));
+  document.body.append(m);
+}
 async function viewHome() {
-  heroBox = el("section", { class: "hero", "aria-live": "polite" });
-  listBox = el("section", { class: "recent", "aria-label": "Recent lectures" });
-  macBox = el("span", { class: "worker" });
-  render(el("header", { class: "top" }, macBox), heroBox, listBox);
+  heroBox = el("section", { class: "hero live rec-card", "aria-live": "polite" });
+  heroBox.hidden = true;
+  listBox = el("section", { class: "recent", "aria-label": "Lectures" });
+  macBtn = el("button", { class: "round", "aria-label": "Mac status", onclick: () => toast(macBtn.dataset.text || "Checking\u2026") }, el("span", { class: "pip" }));
+  const menuBtn = el("button", { class: "round", "aria-label": "Menu", onclick: toggleMenu }, el("span", { class: "burger", "aria-hidden": "true" }));
+  render(el("header", { class: "topbar" }, menuBtn, el("h1", { class: "topbar-title" }, "Lectern"), macBtn), heroBox, listBox);
   drawHero();
   await refreshList();
   poll(refreshList, 5000);
 }
 function drawHero() {
   if (!heroBox || !heroBox.isConnected) return;
+  fab.hidden = R.state !== "idle";
   if (R.state === "idle") {
-    heroBox.className = "hero";
-    heroBox.replaceChildren(
-      el("button", { class: "orb", onclick: recStart, "aria-label": "Start recording" }, el("span", { class: "dot" })),
-      el("h1", { class: "hero-title" }, "Start recording"),
-      el("p", { class: "hero-sub" }, "You'll see a live transcript while you record."),
-      el("a", { class: "btn ghost", href: "#/add" }, "Add a file"));
+    heroBox.hidden = true; heroBox.replaceChildren();
     FX.focus(null);
     return;
   }
   const rec = R.state === "rec";
-  heroBox.className = "hero live" + (rec ? "" : " paused");
+  heroBox.hidden = false;
+  heroBox.className = "hero live rec-card" + (rec ? "" : " paused");
   const anchor = el("span", { class: "orb anchor", "aria-hidden": "true" });
   heroBox.replaceChildren(
     el("p", { class: "state" }, el("span", { class: "beacon" }), rec ? "Recording" : "Paused"),
@@ -383,14 +393,31 @@ function drawHero() {
   lvRender();
   FX.focus(anchor);
 }
+function dayLabel(iso) {
+  const [y, m, d] = (iso || "").split("-").map(Number);
+  if (!y) return "";
+  const dt = new Date(y, m - 1, d), today = new Date(); today.setHours(0, 0, 0, 0);
+  const short = dt.toLocaleDateString(undefined, { day: "numeric", month: "short" });
+  const diff = Math.round((today - dt) / 864e5);
+  return diff === 0 ? `Today, ${short}` : diff === 1 ? `Yesterday, ${short}` : dt.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
+}
+function jobCard(j) {
+  const busy = j.status === "uploading" || j.status === "transcribing" || j.status === "queued";
+  return el("a", { class: "card job", href: `#/j/${j.id}` },
+    el("span", { class: "doc-ico" + (j.has_notes ? " notes" : "") + (busy ? " busy" : "") , "aria-hidden": "true" }),
+    el("div", { class: "job-main" },
+      el("p", { class: "title" }, titleOf(j)),
+      el("p", { class: "meta" }, [j.subject && j.title ? j.subject : null, dur(j.duration_s)].filter(Boolean).join("  \u00b7  ") || "\u00a0")),
+    j.status === "done" && !j.has_notes ? null : el("span", { class: "st " + j.status }, j.has_notes ? "Notes" : statusText(j)));
+}
 async function refreshList() {
   if (!listBox || !listBox.isConnected) return stopPoll();
   let data, unsent = [];
-  try { data = await api("/jobs"); } catch (e) { listBox.replaceChildren(offlineNote(e)); macBox.replaceChildren(); return; }
+  try { data = await api("/jobs"); } catch (e) { listBox.replaceChildren(offlineNote(e)); macBtn.dataset.text = "Can't reach the server"; macBtn.firstChild.className = "pip"; return; }
   try { unsent = (await DB.all()).filter((r) => !(r.id === R.id && R.state !== "idle") && r.id !== upload?.recId); } catch { /* no IndexedDB */ }
-  const d = data.now - data.worker_seen;
-  macBox.replaceChildren(el("span", { class: "pip" + (data.worker_seen && d < 90 ? " on" : "") }),
-    !data.worker_seen ? "Mac not connected yet" : d < 90 ? "Mac connected" : `Mac last seen ${ago(d)}`);
+  const d = data.now - data.worker_seen, on = !!data.worker_seen && d < 90;
+  macBtn.firstChild.className = "pip" + (on ? " on" : "");
+  macBtn.dataset.text = !data.worker_seen ? "Mac not connected yet" : on ? "Mac connected" : `Mac last seen ${ago(d)}`;
   const kids = [];
   if (upload) kids.push(el("a", { class: "notice", href: "#/add" }, `Sending ${upload.name}\u2026 ${Math.floor((100 * upload.sent) / upload.size)}%`));
   for (const r of unsent) {
@@ -400,15 +427,14 @@ async function refreshList() {
       el("button", { class: "btn key sm", onclick: () => openRecording(r) }, "Send"),
       el("button", { class: "btn quiet sm", onclick: async () => { if (confirm("Discard this recording? This can't be undone.")) { await DB.del(r.id); refreshList(); } } }, "Discard")));
   }
-  kids.push(el("h2", { class: "sec" }, "Recent"));
-  if (!data.jobs.length) kids.push(el("p", { class: "empty" }, "Transcripts will show up here. Start recording, or add a file you already have."));
-  else kids.push(el("ul", { class: "jobs" }, data.jobs.map((j) => el("li", {},
-    el("a", { class: "job", href: `#/j/${j.id}` },
-      el("div", { class: "job-main" },
-        el("p", { class: "title" }, titleOf(j)),
-        el("p", { class: "meta" }, [shortDate(j.date), j.subject && j.title ? j.subject : null, dur(j.duration_s)].filter(Boolean).join("  \u00b7  "))),
-      el("span", { class: "st " + j.status }, j.has_notes ? "Notes" : statusText(j)))))));
-  kids.push(el("a", { class: "btn quiet wide checklink", href: "#/check" }, "Phone check"));
+  if (!data.jobs.length) kids.push(el("p", { class: "empty" }, "Transcripts will show up here. Tap the record button, or add a file from the menu."));
+  let day = null;
+  const sorted = data.jobs.filter((j) => !(R.state !== "idle" && j.id === LV.jobId))  // the running recording has its own card above
+    .sort((x, y) => (y.date || "").localeCompare(x.date || "") || y.created - x.created);
+  for (const j of sorted) {
+    if (j.date !== day) { day = j.date; kids.push(el("h2", { class: "day" }, dayLabel(day))); }
+    kids.push(jobCard(j));
+  }
   listBox.replaceChildren(...kids);
 }
 
@@ -780,6 +806,8 @@ function route() {
   stopPoll();
   FX.reading(false);
   window.scrollTo(0, 0);
+  document.getElementById("menu")?.remove();
+  fab.hidden = true;  // only the home screen shows the record button
   if (h === "#/add") return viewUpload();
   if (h === "#/check") return viewCheck();
   const nm = h.match(/^#\/name\/([0-9a-f]{32})$/);

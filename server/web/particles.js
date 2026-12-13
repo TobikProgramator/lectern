@@ -10,7 +10,7 @@ window.FX = (() => {
   let dim = 1, dimTo = 1, level = 0, focusEl = null, recording = false;
   // quiet zones: over text and controls particles nearly vanish, so they never cover anything
   let zones = [], zonesAt = 0;
-  const QUIET = "main p, main h1, main h2, main h3, main li, main a, main button, main input, main textarea, main time, #recpill";
+  const QUIET = "main p, main h1, main h2, main h3, main li, main a, main button, main input, main textarea, main time, #recpill, #fab, .menu a";
   function updateZones(now) {
     if (now - zonesAt < 400) return;
     zonesAt = now;
