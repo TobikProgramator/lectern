@@ -410,12 +410,13 @@ def _claim_wait(seconds: float) -> dict | None:
     """Long poll: the worker keeps the connection open and gets a job the moment an upload completes."""
     end = time.time() + max(0.0, min(seconds, 30.0))
     while True:
+        _worker_seen(touch=True)  # heartbeat, also while only live passes are being served
+        lv = _claim_live()  # a recording in progress comes before the queue of finished recordings
+        if lv:
+            return lv | {"_live": True}
         m = _claim()
         if m:
             return m
-        lv = _claim_live()
-        if lv:
-            return lv | {"_live": True}
         if time.time() >= end:
             return None
         with _WAKE:

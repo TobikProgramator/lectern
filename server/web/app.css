@@ -313,3 +313,40 @@ main { padding-bottom: 120px; }
   background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
   box-shadow: var(--glass-edge), var(--glass-drop); border: 0; }
 #fab { background: radial-gradient(circle at 50% 22%, rgba(255, 255, 255, .14), rgba(255, 255, 255, .03) 60%), rgba(20, 22, 27, .6); box-shadow: var(--glass-edge), 0 18px 34px -12px rgba(255, 90, 79, .45), var(--glass-drop); }
+
+/* ===== Shared screens: top bar actions, panels ===== */
+.topbar .round { text-decoration: none; }
+.round-spacer { display: block; width: 46px; height: 46px; }
+.topbar-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chev { display: block; width: 10px; height: 10px; border-left: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: translateX(2px) rotate(45deg); }
+.trash { position: relative; display: block; width: 13px; height: 15px; border: 1.8px solid currentColor; border-top: 0; border-radius: 0 0 3px 3px; margin-top: 3px; }
+.trash::before { content: ""; position: absolute; left: -4px; right: -4px; top: -4px; height: 1.8px; background: currentColor; border-radius: 1px; }
+.trash::after { content: ""; position: absolute; left: 3px; top: -7px; width: 4px; height: 3px; border: 1.8px solid currentColor; border-bottom: 0; border-radius: 2px 2px 0 0; }
+.danger-round:active { color: #ff8b80; }
+main > .meta { text-align: center; margin: 0 0 4px; }
+.panel { display: grid; gap: 16px; padding: 18px; border-radius: 22px;
+  background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--glass-edge), var(--glass-drop); }
+.panel input[type=text], .panel input[type=date] { background: rgba(255, 255, 255, .04); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .07); backdrop-filter: none; -webkit-backdrop-filter: none; }
+.panel .seg { background: rgba(255, 255, 255, .04); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .06); backdrop-filter: none; -webkit-backdrop-filter: none; }
+.panel.progress { margin-top: 14px; }
+
+/* ===== Calmer depth: less shine, softer shadows, flatter buttons ===== */
+:root {
+  --glass: linear-gradient(180deg, rgba(255, 255, 255, .055), rgba(255, 255, 255, .02));
+  --glass-edge: inset 0 1px 0 rgba(255, 255, 255, .06), inset 0 0 0 1px rgba(255, 255, 255, .05);
+  --glass-drop: 0 8px 20px -16px rgba(0, 0, 0, .6);
+  --blur: blur(18px) saturate(130%);
+}
+.btn.key { background: #e9ecf3; box-shadow: 0 4px 12px -9px rgba(0, 0, 0, .7); }
+.btn.key:active { box-shadow: none; }
+.btn.stop { background: rgba(255, 90, 79, .13); box-shadow: inset 0 0 0 1px rgba(255, 90, 79, .32); }
+.orb, #fab { box-shadow: var(--glass-edge), var(--glass-drop); }
+#fab { box-shadow: var(--glass-edge), 0 10px 22px -16px rgba(255, 90, 79, .35), var(--glass-drop); }
+.orb .dot, #fab .dot { background: radial-gradient(circle at 40% 32%, #ff8a80, #ff5a4f 62%, #e5483d); box-shadow: inset 0 1px 2px rgba(255, 255, 255, .25), 0 3px 10px -5px rgba(255, 90, 79, .55); }
+.tabs button[aria-selected=true], .seg input:checked + span { background: rgba(255, 255, 255, .095); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .09), 0 3px 8px -6px rgba(0, 0, 0, .6); }
+.reading { box-shadow: var(--glass-edge), 0 0 0 1px rgba(143, 163, 255, .13), var(--glass-drop); }
+.livebox { box-shadow: var(--glass-edge), 0 0 0 1px rgba(143, 163, 255, .12), var(--glass-drop); }
+.drop-ico { box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), 0 4px 10px -8px rgba(143, 163, 255, .6); }
+.meter, .track { box-shadow: none; }
+.meter span, .track .fill { box-shadow: none; }
+#recpill { box-shadow: 0 6px 18px -10px rgba(0, 0, 0, .6), inset 0 0 0 1px rgba(255, 90, 79, .3); }

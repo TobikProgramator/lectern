@@ -83,7 +83,14 @@ function poll(fn, ms) {
 function offlineNote(e) {
   return el("p", { class: "notice" }, e.status === 403 ? e.message : "Can't reach the server right now. Is Tailscale on in your phone?");
 }
-const back = (label = "Back") => el("a", { class: "back", href: "#/" }, el("span", { "aria-hidden": "true" }, "\u2039"), label);
+// Top bar shared by every screen: round back button, centred title, optional round action on the right.
+function bar(title, right) {
+  return el("header", { class: "topbar" },
+    el("a", { class: "round", href: "#/", "aria-label": "Back" }, el("span", { class: "chev", "aria-hidden": "true" })),
+    el("h1", { class: "topbar-title" }, title),
+    right || el("span", { class: "round-spacer", "aria-hidden": "true" }));
+}
+const trashBtn = (j) => el("button", { class: "round danger-round", "aria-label": "Delete lecture", onclick: () => remove(j) }, el("span", { class: "trash", "aria-hidden": "true" }));
 
 // ---------- recordings on the phone (IndexedDB): nothing is lost, even if the app crashes ----------
 const DB = (() => {
@@ -123,7 +130,7 @@ const LV = { jobId: null, off: 0, p: null, again: false, err: null, segs: [], dr
   run: false, mem: new Blob([]), memStart: 0, prevDraft: [] };
 function lvReset() {
   Object.assign(LV, { jobId: null, off: 0, p: null, again: false, err: null, segs: [], draft: "", rev: -1, seen: 0, now: 0,
-    run: false, mem: new Blob([]), memStart: 0, prevDraft: [] });
+    run: false, mem: new Blob([]), memStart: 0, prevDraft: [], words: [], shown: 0, nodes: [], ticking: false });
 }
 // New audio goes into memory first (so uploading never has to re-read everything from IndexedDB) and is dropped from
 // memory once the server confirms it. IndexedDB keeps its own copy for safety.
@@ -192,19 +199,59 @@ function lvStatus() {
   if (!LV.segs.length && !LV.draft) return elapsed() < 20000 ? "Listening\u2026" : "No speech to transcribe yet.";
   return "Live";
 }
-function lvRender() {
-  const body = document.getElementById("live-body"), st = document.getElementById("live-s");
-  if (!body) return;
-  st.textContent = lvStatus();
+// Words are revealed one after another at a calm, steady pace (faster only when a long backlog builds up), instead of a
+// whole sentence appearing at once. Words that were already shown can still change silently when the Mac corrects them.
+LV.words = []; LV.shown = 0; LV.nodes = []; LV.ticking = false;
+function lvTarget() {
+  const done = LV.segs.join(" ").split(/\s+/).filter(Boolean), draft = LV.draft.split(/\s+/).filter(Boolean);
+  LV.words = done.map((t) => ({ t, draft: false })).concat(draft.map((t) => ({ t, draft: true })));
+}
+function lvPara() {
+  const body = document.getElementById("live-body");
+  if (!body) return null;
+  let p = body.querySelector(".lv-text");
+  if (!p) { p = el("p", { class: "lv-text" }); body.replaceChildren(p); LV.nodes = []; }
+  if (LV.nodes.length && !p.contains(LV.nodes[0])) LV.nodes = [];  // the panel was rebuilt (pause/resume): restore what was shown
+  if (!LV.nodes.length && LV.shown) for (let i = 0; i < Math.min(LV.shown, LV.words.length); i++) lvAppend(p, i, false);
+  return p;
+}
+function lvAppend(p, i, animate) {
+  const w = LV.words[i];
+  const n = el("span", { class: (w.draft ? "lv-draft" : "lv-done") + (animate ? " w-new" : "") }, w.t);
+  if (LV.nodes.length) p.append(" ");
+  p.append(n);
+  LV.nodes.push(n);
+}
+function lvSync(p) {  // silent corrections of words that are already visible
+  for (let i = 0; i < LV.nodes.length; i++) {
+    const w = LV.words[i], n = LV.nodes[i];
+    if (!w) { n.remove(); LV.nodes.length = i; LV.shown = Math.min(LV.shown, i); break; }
+    if (n.textContent !== w.t) n.textContent = w.t;
+    const cls = w.draft ? "lv-draft" : "lv-done";
+    if (!n.classList.contains(cls)) { n.classList.remove("lv-draft", "lv-done"); n.classList.add(cls); }
+  }
+}
+function lvTick() {
+  const body = document.getElementById("live-body"), p = lvPara();
+  if (!p || R.state === "idle") { LV.ticking = false; return; }
+  lvSync(p);
+  const backlog = LV.words.length - LV.shown;
+  if (backlog <= 0) { LV.ticking = false; return; }
   const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 40;  // only follow if you are reading the newest text
-  const draft = LV.draft ? LV.draft.split(/\s+/) : [];
-  let common = 0;  // words that did not change since the last render stay still; changed or new words fade in
-  while (common < draft.length && common < LV.prevDraft.length && draft[common] === LV.prevDraft[common]) common++;
-  LV.prevDraft = draft;
-  const p = el("p", { class: "lv-text" }, el("span", { class: "lv-done" }, LV.segs.join(" ")));
-  draft.forEach((w, i) => p.append(" ", el("span", { class: "lv-draft" + (i >= common ? " w-new" : "") }, w)));
-  body.replaceChildren(p);
+  lvAppend(p, LV.shown, true); LV.shown++;  // always exactly one word at a time
   if (stick) body.scrollTop = body.scrollHeight;
+  // Pace: spread the waiting words over about 2.6 s (so they finish about when the next batch arrives), never faster
+  // than 14 words/s and never slower than 3/s; a big backlog is caught up at the maximum pace.
+  setTimeout(lvTick, Math.max(70, Math.min(330, 2600 / backlog)));
+}
+function lvRender() {
+  const st = document.getElementById("live-s");
+  if (!st) return;
+  st.textContent = lvStatus();
+  lvTarget();
+  const p = lvPara();
+  if (p) lvSync(p);
+  if (!LV.ticking && LV.words.length > LV.shown) { LV.ticking = true; lvTick(); }
 }
 function liveBox() {
   return el("section", { class: "livebox", "aria-label": "Live transcript" },
@@ -473,14 +520,15 @@ function viewUpload() {
     },
   },
     drop,
-    el("label", {}, el("span", { class: "lab" }, "Subject"), subject),
-    el("label", {}, el("span", { class: "lab" }, "Title"), title),
-    el("label", {}, el("span", { class: "lab" }, "Date"), date),
-    el("div", {}, el("span", { class: "lab" }, "Where was it recorded"),
-      el("div", { class: "seg", role: "radiogroup", "aria-label": "Where was it recorded" },
-        seg("room", "In the room", true), seg("call", "Online call", false))),
+    el("div", { class: "panel" },
+      el("label", {}, el("span", { class: "lab" }, "Subject"), subject),
+      el("label", {}, el("span", { class: "lab" }, "Title"), title),
+      el("label", {}, el("span", { class: "lab" }, "Date"), date),
+      el("div", {}, el("span", { class: "lab" }, "Where was it recorded"),
+        el("div", { class: "seg", role: "radiogroup", "aria-label": "Where was it recorded" },
+          seg("room", "In the room", true), seg("call", "Online call", false)))),
     go);
-  render(back(), el("h1", { class: "page" }, p ? "Send recording" : "Add a file"), form);
+  render(bar(p ? "Send recording" : "Add a file"), form);
 }
 
 async function startUpload(f, meta, recId) {
@@ -531,9 +579,9 @@ function drawProgress() {
   if (location.hash !== "#/add" || !upload) return;
   const u = upload, pct = Math.floor((100 * u.sent) / u.size);
   const fill = el("span", { class: "fill" });
-  const view = [back("Home"), el("h1", { class: "page" }, "Sending"),
-    el("p", { class: "meta" }, u.name),
-    el("div", { class: "progress" },
+  const view = [bar("Sending"),
+    el("p", { class: "meta center" }, u.name),
+    el("div", { class: "panel progress" },
       el("p", { class: "num" }, `${pct}%`),
       el("div", { class: "track", role: "progressbar", "aria-valuenow": pct, "aria-valuemin": 0, "aria-valuemax": 100 }, fill),
       el("p", { class: "hint" }, `${mb(u.sent)} of ${mb(u.size)}${u.error ? "" : `. ${u.state}`}`))];
@@ -565,7 +613,7 @@ async function viewCheck() {
   };
   const mic = el("button", { class: "btn soft wide", onclick: testMic }, "Test the microphone");
   const again = el("button", { class: "btn key wide", onclick: run }, "Check again");
-  render(back("Home"), el("h1", { class: "page" }, "Phone check"), sum, list, mic, again);
+  render(bar("Phone check"), sum, list, mic, again);
 
   async function testMic() {
     mic.disabled = true; mic.textContent = "Listening for 3 s, say something\u2026";
@@ -653,7 +701,7 @@ async function viewName(id) {
     el("div", {}, el("span", { class: "lab" }, "Where was it recorded"),
       el("div", { class: "seg", role: "radiogroup", "aria-label": "Where was it recorded" }, seg("room", "In the room"), seg("call", "Online call"))),
     el("button", { class: "btn key wide", type: "submit" }, "Save"));
-  render(back("Home"), el("h1", { class: "page" }, "Name this recording"),
+  render(bar("Name this recording"),
     el("p", { class: "meta" }, "The full transcript is already being made. These details just make it easier to find."), form,
     el("a", { class: "btn quiet wide", href: `#/j/${id}` }, "Skip"));
 }
@@ -663,7 +711,7 @@ async function viewJob(id, tab = "transcript") {
   FX.reading(true);
   let j;
   try { j = await api(`/jobs/${id}`); } catch (e) {
-    render(back(), e.status === 404 ? el("p", { class: "empty" }, "This lecture no longer exists.") : offlineNote(e));
+    render(bar("Lecture"), e.status === 404 ? el("p", { class: "empty" }, "This lecture no longer exists.") : offlineNote(e));
     return;
   }
   if (j.status === "done") {
@@ -696,7 +744,7 @@ function facts(j) {
     j.took_s ? `transcribed in ${dur(j.took_s)}` : null, j.polish === "done" ? "polished" : null].filter(Boolean).join("  \u00b7  "));
 }
 function drawWaiting(j) {
-  const parts = [back(), el("h1", { class: "page" }, titleOf(j)), facts(j)];
+  const parts = [bar(titleOf(j), trashBtn(j)), facts(j)];
   if (j.status === "error") {
     parts.push(el("p", { class: "err" }, j.error || "The transcription failed."));
     if (!j.audio_deleted) parts.push(el("button", { class: "btn key wide", onclick: async () => {
@@ -709,7 +757,6 @@ function drawWaiting(j) {
       : `Sent ${Math.floor((100 * j.received) / j.size)}%. The upload didn't finish; add the same file again and it resumes.`;
     parts.push(el("div", { class: "waiting" }, el("span", { class: "st " + j.status }, STATUS[j.status]), el("p", {}, text)));
   }
-  parts.push(el("button", { class: "danger", onclick: () => remove(j) }, "Delete lecture"));
   render(...parts);
 }
 function tabsFor(j, md, notes, tab) {
@@ -731,10 +778,9 @@ function drawDone(j, md, notes, tab) {
         el("button", { class: "btn soft", onclick: () => copy(notes, "Notes copied.") }, "Copy"),
         el("button", { class: "btn soft", onclick: () => editNotes(j, md, notes) }, "Edit")),
       el("article", { class: "reading notes" }, renderNotes(notes))];
-  render(back(), el("h1", { class: "page" }, titleOf(j)), facts(j),
+  render(bar(titleOf(j), trashBtn(j)), facts(j),
     j.polish === "working" ? el("p", { class: "hint" }, "Polishing grammar and spelling. The text updates when it's done.") : null,
-    tabsFor(j, md, notes, tab), ...body,
-    el("button", { class: "danger", onclick: () => remove(j) }, "Delete lecture"));
+    tabsFor(j, md, notes, tab), ...body);
 }
 function editNotes(j, md, notes) {
   const ta = el("textarea", { rows: 14, placeholder: "Paste the notes your assistant made from the transcript." });
@@ -748,7 +794,7 @@ function editNotes(j, md, notes) {
       if (text) drawDone(j, md, text, "notes"); else drawDone(j, md, "", "transcript");
     } catch (e) { toast(e.message); save.disabled = false; }
   } }, "Save notes");
-  render(back(), el("h1", { class: "page" }, titleOf(j)), facts(j), tabsFor(j, md, notes, "notes"),
+  render(bar(titleOf(j), trashBtn(j)), facts(j), tabsFor(j, md, notes, "notes"),
     el("label", { class: "notes-edit" }, el("span", { class: "lab" }, notes ? "Edit notes" : "Notes from your assistant"), ta), save,
     notes ? null : el("p", { class: "hint gap" }, "On the Transcript tab tap Copy for notes assistant, paste it into your assistant, and copy the result back here."));
 }
