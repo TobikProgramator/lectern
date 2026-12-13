@@ -3,7 +3,8 @@
 Runs as a daemon (launchd, `lectern worker`): it holds a long-lived connection to the server and starts a job the
 moment a recording arrives, as long as the Mac is awake. One instance at a time (lock); the Mac is only kept awake
 (`caffeinate`) while a transcription runs. Settings: ~/.lectern/config.json
-  {"server": "https://<your-host>/lectern/api", "model": "turbo", "profile": "basic", "language": "en"}
+  {"server": "https://<your-host>/lectern/api", "model": "turbo", "profile": "basic", "language": "en",
+   "polish_model": "mlx-community/gemma-3-4b-it-qat-4bit"}      <- optional grammar/spelling polish, see polish.py
 (the server can also be set with the LECTERN_SERVER environment variable)
 """
 import fcntl
@@ -14,6 +15,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -24,7 +26,7 @@ from . import audio, correct, glossary, live, output
 from .transcribe import build_prompt
 
 HOME = Path.home() / ".lectern"
-DEFAULTS = {"server": "", "model": "turbo", "profile": "basic", "language": None}
+DEFAULTS = {"server": "", "model": "turbo", "profile": "basic", "language": None, "polish_model": None}
 ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
 EXT_RE = re.compile(r"^[a-z0-9]{1,5}\Z")
 MAX_JSON = 2 * 1024 ** 2       # a server response longer than this is suspicious
@@ -155,8 +157,36 @@ def process(api: Api, job: dict, cfg: dict) -> None:
         api.json("POST", f"/worker/jobs/{i}/result", md.encode(), ctype="text/markdown; charset=utf-8", timeout=120,
                  query={"duration_s": round(r["duration_s"], 1), "took_s": round(r["took_s"], 1), "model": r["model"],
                         "delete_audio": 1})
+        if live.POLISHER:  # the raw transcript is already in the app; the polished one replaces it when ready
+            threading.Thread(target=polish_final, args=(api, i, r["segments"], meta), daemon=True, name="polish-final").start()
     live.cleanup(i)
     _log(f"Job {i} done: {r['duration_s'] / 60:.1f} min in {r['took_s']:.0f} s")
+
+
+def polish_final(api: Api, job_id: str, segments: list[dict], meta: dict) -> None:
+    """Polishes the finished transcript sentence by sentence in the background and swaps it in when done."""
+    awake = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())]) if sys.platform == "darwin" else None
+    try:
+        api.json("POST", f"/worker/jobs/{job_id}/polish", {"state": "working"})
+        out, prev = [], ""
+        for sg in segments:
+            while live.active():  # a recording in progress comes first
+                time.sleep(1)
+            text = live.POLISHER.polish(sg["text"], prev)
+            out.append({**sg, "text": text})
+            prev = text
+        md = output.markdown(out, {**meta, "polished": "yes"})
+        api.json("POST", f"/worker/jobs/{job_id}/transcript", md.encode(), ctype="text/markdown; charset=utf-8", timeout=120)
+        _log(f"Job {job_id} polished.")
+    except Exception as e:  # noqa: BLE001
+        _log(f"Polishing {job_id} failed: {type(e).__name__}: {e}")
+        try:
+            api.json("POST", f"/worker/jobs/{job_id}/polish", {"state": "failed"})
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        if awake:
+            awake.terminate()
 
 
 def _last_line(e: BaseException) -> str:
@@ -225,6 +255,9 @@ def main(once: bool, server: str | None) -> int:
         _log('No server address. Set "server" in ~/.lectern/config.json or the LECTERN_SERVER environment variable.')
         return 2
     api = Api(cfg["server"])
+    if cfg.get("polish_model"):
+        from .polish import Polisher
+        live.start_polisher(Polisher(cfg["polish_model"], cfg.get("language")))
     for f in (HOME / "live").glob("*.bin"):  # leftovers of live recordings from a previous run
         f.unlink(missing_ok=True)
     errors = 0

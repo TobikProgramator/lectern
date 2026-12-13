@@ -123,7 +123,7 @@ def _audio(m: dict) -> Path:
 
 def _public(m: dict) -> dict:
     keep = ("id", "title", "subject", "date", "source", "filename", "size", "received", "status", "phase", "phase_text",
-            "error", "created", "updated", "started_at", "done_at", "duration_s", "took_s", "model", "audio_deleted", "live")
+            "error", "created", "updated", "started_at", "done_at", "duration_s", "took_s", "model", "audio_deleted", "live", "polish")
     return {k: m.get(k) for k in keep} | {"has_result": (_dir(m["id"]) / "transcript.md").exists(),
                                           "has_notes": (_dir(m["id"]) / "notes.md").exists()}
 
@@ -485,7 +485,6 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
         return _send(h, 200, f.read_bytes(), "text/markdown; charset=utf-8")
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/live", rest)) and method == "GET":
         one(mm.group(1))
-        since = max(0, int(_num((q.get("since") or ["0"])[0])))
         client_rev = int(_num((q.get("rev") or ["-1"])[0], -1))
         end = time.time() + min(_num((q.get("wait") or ["0"])[0]), 25.0)  # long poll: answer as soon as something changed
         while True:
@@ -494,7 +493,9 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
                 break
             with _LIVE_COND:
                 _LIVE_COND.wait(timeout=min(2.0, max(0.05, end - time.time())))
-        return _send(h, 200, {"segments": lv["segments"][since:], "count": len(lv["segments"]), "draft": lv["draft"],
+        changes = [{"i": n, "start": sg.get("start", 0), "text": sg["text"]} for n, sg in enumerate(lv["segments"])
+                   if sg.get("rev", 0) > client_rev]  # new segments and segments edited (polished) since the client's revision
+        return _send(h, 200, {"changes": changes, "count": len(lv["segments"]), "draft": lv["draft"],
                               "upto": lv["upto"], "at": lv["at"], "rev": lv.get("rev", 0), "now": int(time.time()),
                               "worker_seen": _worker_seen()})
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/meta", rest)) and method == "POST":
@@ -516,21 +517,28 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
             m = one(i)
             lv = _live_read(i)
             segs = b.get("segments") if isinstance(b.get("segments"), list) else []
-            new = [{"start": _num(x.get("start")), "text": str(x.get("text", ""))[:2000]}
+            lv["rev"] = int(lv.get("rev", 0)) + 1
+            new = [{"start": _num(x.get("start")), "text": str(x.get("text", ""))[:2000], "rev": lv["rev"]}
                    for x in segs if isinstance(x, dict) and str(x.get("text", "")).strip()]
             lv["segments"] = (lv["segments"] + new)[-5000:]
-            lv["draft"] = str(b.get("draft", ""))[:3000]
-            lv["upto"] = _num(b.get("upto"), lv["upto"])
-            lv["at"] = int(time.time())
-            lv["rev"] = int(lv.get("rev", 0)) + 1
+            for ed in (b.get("edits") if isinstance(b.get("edits"), list) else []):  # polished text replaces a confirmed sentence
+                if isinstance(ed, dict) and isinstance(ed.get("i"), int) and 0 <= ed["i"] < len(lv["segments"]) \
+                        and str(ed.get("text", "")).strip():
+                    lv["segments"][ed["i"]].update(text=str(ed["text"])[:2000], rev=lv["rev"])
+            only_edits = bool(b.get("edits_only"))  # a polish result: must not touch the draft or the pass bookkeeping
+            if not only_edits:
+                lv["draft"] = str(b.get("draft", ""))[:3000]
+                lv["upto"] = _num(b.get("upto"), lv["upto"])
+                lv["at"] = int(time.time())
             _need_space(1 << 20)
             _atomic(_live_file(i), json.dumps(lv, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-            m["live_received"] = int(_num(b.get("received"), m.get("live_received", 0)))
-            m["live_lease"] = 0
-            _save(m)
+            if not only_edits:
+                m["live_received"] = int(_num(b.get("received"), m.get("live_received", 0)))
+                m["live_lease"] = 0
+                _save(m)
         with _LIVE_COND:
             _LIVE_COND.notify_all()
-        return _send(h, 200, {"ok": True})
+        return _send(h, 200, {"ok": True, "count": len(lv["segments"])})
     if mm := re.fullmatch(r"jobs/([0-9a-f]{32})/notes", rest):
         i = mm.group(1)
         f = _dir(one(i)["id"]) / "notes.md"
@@ -581,6 +589,28 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
                 if (q.get("delete_audio") or ["1"])[0] == "1":
                     _audio(m).unlink(missing_ok=True)
                     m["audio_deleted"] = True
+            _save(m)
+        return _send(h, 200, _public(m))
+    if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/polish", rest)) and method == "POST":
+        b = _json_body(h)
+        with _joblock(mm.group(1)):
+            m = one(mm.group(1))
+            m["polish"] = "working" if b.get("state") == "working" else ("" if b.get("state") == "failed" else m.get("polish", ""))
+            _save(m)
+        return _send(h, 200, _public(m))
+    if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/transcript", rest)) and method == "POST":
+        md = _raw_body(h, 8 * 1024 ** 2)
+        _need_space(len(md))
+        i = mm.group(1)
+        with _joblock(i):
+            m = one(i)
+            if m["status"] != "done":
+                raise Http(409, "The job is not done.")
+            raw = _dir(i) / "transcript.raw.md"
+            if not raw.exists():  # keep the unpolished original
+                shutil.copyfile(_dir(i) / "transcript.md", raw)
+            _atomic(_dir(i) / "transcript.md", md)
+            m["polish"] = "done"
             _save(m)
         return _send(h, 200, _public(m))
     raise Http(404, "Unknown address.")

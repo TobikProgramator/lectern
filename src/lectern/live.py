@@ -6,8 +6,10 @@ agree on it. Unconfirmed text is sent as a grey draft that keeps changing. Corre
 snapping) are applied before anything leaves the Mac, so the phone never shows the uncorrected version.
 
 The final transcript is made later by a full pass over the finished recording; this is only the preview."""
+import queue
 import re
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -15,6 +17,8 @@ from . import audio, correct, glossary
 from .glossary import HOME
 from .transcribe import transcribe
 
+POLISHER = None      # a polish.Polisher when "polish_model" is configured
+_POLISH_Q: "queue.Queue" = queue.Queue()
 LIVE: dict[str, dict] = {}  # {job id: {"file": Path, "end": s of confirmed text, "prev": unconfirmed sentence keys, "t": last used}}
 MIN_WINDOW = 1.0     # seconds of new audio needed before a pass is worth running
 MAX_WINDOW = 20.0    # if nothing gets confirmed for this long, force-confirm all but the last FORCE_TAIL seconds
@@ -61,7 +65,7 @@ def live_pass(api, job: dict, cfg: dict, code: str | None) -> None:
         body = {"segments": segments, "draft": draft, "received": received}
         if upto is not None:
             body["upto"] = upto
-        api.json("POST", f"/worker/jobs/{i}/live", body)
+        return api.json("POST", f"/worker/jobs/{i}/live", body)
 
     with tempfile.TemporaryDirectory(prefix="lectern-live-") as tmp:
         try:
@@ -101,7 +105,35 @@ def live_pass(api, job: dict, cfg: dict, code: str | None) -> None:
     if confirmed:
         st["end"] = confirmed[-1]["end"]
         out = [{"start": sg["start"], "text": _fix(sg["text"], terms)} for sg in confirmed]
-    post(out, _fix(" ".join(sg["text"] for sg in rest), terms), st["end"])
+    answer = post(out, _fix(" ".join(sg["text"] for sg in rest), terms), st["end"])
+    if POLISHER and out and isinstance(answer, dict) and isinstance(answer.get("count"), int):
+        base = answer["count"] - len(out)  # index of the first new sentence on the server
+        for n, sg in enumerate(out):
+            _POLISH_Q.put((api, i, base + n, sg["text"], st.get("last", "")))
+            st["last"] = sg["text"]
+
+
+def active() -> bool:
+    """True while a recording is being transcribed live (final-transcript polishing then steps aside)."""
+    return any(time.time() - st.get("t", 0) < 10 for st in LIVE.values())
+
+
+def start_polisher(polisher) -> None:
+    """Background thread that polishes confirmed live sentences and swaps them in on the phone."""
+    global POLISHER
+    POLISHER = polisher
+
+    def run():
+        while True:
+            api, job_id, idx, text, context = _POLISH_Q.get()
+            try:
+                fixed = polisher.polish(text, context)
+                if fixed != text:
+                    api.json("POST", f"/worker/jobs/{job_id}/live", {"edits": [{"i": idx, "text": fixed}], "edits_only": True})
+            except Exception:  # polishing is a bonus
+                pass
+
+    threading.Thread(target=run, daemon=True, name="polish-live").start()
 
 
 def cleanup_stale() -> None:

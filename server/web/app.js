@@ -119,10 +119,10 @@ const DB = (() => {
 // ---------- live upload and transcript preview ----------
 // While recording, finished 1 s chunks are sent to the server at once; the Mac transcribes them and the text flows into
 // a panel word by word. If the connection drops, the recording keeps saving on the phone and catches up afterwards.
-const LV = { jobId: null, off: 0, p: null, again: false, err: null, text: "", n: 0, draft: "", rev: -1, seen: 0, now: 0,
+const LV = { jobId: null, off: 0, p: null, again: false, err: null, segs: [], draft: "", rev: -1, seen: 0, now: 0,
   run: false, mem: new Blob([]), memStart: 0, prevDraft: [] };
 function lvReset() {
-  Object.assign(LV, { jobId: null, off: 0, p: null, again: false, err: null, text: "", n: 0, draft: "", rev: -1, seen: 0, now: 0,
+  Object.assign(LV, { jobId: null, off: 0, p: null, again: false, err: null, segs: [], draft: "", rev: -1, seen: 0, now: 0,
     run: false, mem: new Blob([]), memStart: 0, prevDraft: [] });
 }
 // New audio goes into memory first (so uploading never has to re-read everything from IndexedDB) and is dropped from
@@ -177,9 +177,9 @@ async function lvLoop() {
   while (LV.run && R.state !== "idle") {
     if (!LV.jobId) { await sleep(300); continue; }
     try {
-      const d = await api(`/jobs/${LV.jobId}/live?since=${LV.n}&rev=${LV.rev}&wait=20`);
-      if (d.segments.length) LV.text += (LV.text ? " " : "") + d.segments.map((x) => x.text).join(" ");
-      LV.n = d.count; LV.draft = d.draft; LV.rev = d.rev; LV.seen = d.worker_seen; LV.now = d.now;
+      const d = await api(`/jobs/${LV.jobId}/live?rev=${LV.rev}&wait=20`);
+      for (const c of d.changes) LV.segs[c.i] = c.text;  // new sentences, and sentences replaced by their polished version
+      LV.draft = d.draft; LV.rev = d.rev; LV.seen = d.worker_seen; LV.now = d.now;
       lvRender();
     } catch { lvRender(); await sleep(1500); }
   }
@@ -189,7 +189,7 @@ function lvStatus() {
   if (LV.err) return "Connection lost. Saving on the phone, it will catch up.";
   if (!LV.jobId) return "Connecting\u2026";
   if (LV.now && LV.now - LV.seen > 90) return "Your Mac is asleep. Live text resumes when it wakes; the full transcript arrives after the recording.";
-  if (!LV.text && !LV.draft) return elapsed() < 20000 ? "Listening\u2026" : "No speech to transcribe yet.";
+  if (!LV.segs.length && !LV.draft) return elapsed() < 20000 ? "Listening\u2026" : "No speech to transcribe yet.";
   return "Live";
 }
 function lvRender() {
@@ -201,7 +201,7 @@ function lvRender() {
   let common = 0;  // words that did not change since the last render stay still; changed or new words fade in
   while (common < draft.length && common < LV.prevDraft.length && draft[common] === LV.prevDraft[common]) common++;
   LV.prevDraft = draft;
-  const p = el("p", { class: "lv-text" }, el("span", { class: "lv-done" }, LV.text));
+  const p = el("p", { class: "lv-text" }, el("span", { class: "lv-done" }, LV.segs.join(" ")));
   draft.forEach((w, i) => p.append(" ", el("span", { class: "lv-draft" + (i >= common ? " w-new" : "") }, w)));
   body.replaceChildren(p);
   if (stick) body.scrollTop = body.scrollHeight;
@@ -642,6 +642,13 @@ async function viewJob(id, tab = "transcript") {
   }
   if (j.status === "done") {
     const [md, notes] = await Promise.all([api(`/jobs/${id}/result`).catch(() => ""), api(`/jobs/${id}/notes`).catch(() => "")]);
+    if (j.polish === "working") {  // the polished transcript replaces this one when ready
+      poll(async () => {
+        if (location.hash !== `#/j/${id}`) return stopPoll();
+        const n = await api(`/jobs/${id}`);
+        if (n.polish !== "working") { stopPoll(); viewJob(id, tab); }
+      }, 5000);
+    }
     return drawDone(j, md, notes, tab);
   }
   drawWaiting(j);
@@ -660,7 +667,7 @@ async function viewJob(id, tab = "transcript") {
 }
 function facts(j) {
   return el("p", { class: "meta" }, [j.subject, shortDate(j.date), j.source === "call" ? "online" : "in the room", dur(j.duration_s),
-    j.took_s ? `transcribed in ${dur(j.took_s)}` : null].filter(Boolean).join("  \u00b7  "));
+    j.took_s ? `transcribed in ${dur(j.took_s)}` : null, j.polish === "done" ? "polished" : null].filter(Boolean).join("  \u00b7  "));
 }
 function drawWaiting(j) {
   const parts = [back(), el("h1", { class: "page" }, titleOf(j)), facts(j)];
@@ -698,7 +705,9 @@ function drawDone(j, md, notes, tab) {
         el("button", { class: "btn soft", onclick: () => copy(notes, "Notes copied.") }, "Copy"),
         el("button", { class: "btn soft", onclick: () => editNotes(j, md, notes) }, "Edit")),
       el("article", { class: "reading notes" }, renderNotes(notes))];
-  render(back(), el("h1", { class: "page" }, titleOf(j)), facts(j), tabsFor(j, md, notes, tab), ...body,
+  render(back(), el("h1", { class: "page" }, titleOf(j)), facts(j),
+    j.polish === "working" ? el("p", { class: "hint" }, "Polishing grammar and spelling. The text updates when it's done.") : null,
+    tabsFor(j, md, notes, tab), ...body,
     el("button", { class: "danger", onclick: () => remove(j) }, "Delete lecture"));
 }
 function editNotes(j, md, notes) {
