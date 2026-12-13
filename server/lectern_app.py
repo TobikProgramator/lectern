@@ -570,6 +570,19 @@ def _claim_task() -> dict | None:
     return None
 
 
+# ---------- corrections taught from the phone ("tap a word to fix it") ----------
+def _corr_file() -> Path:
+    return BASE / "_corrections.json"
+
+
+def _corr_load() -> list[dict]:
+    try:
+        d = json.loads(_corr_file().read_text(encoding="utf-8"))
+        return [x for x in d if isinstance(x, dict) and x.get("wrong")] if isinstance(d, list) else []
+    except (OSError, ValueError):
+        return []
+
+
 def _route(h, method: str, rest: str, q: dict) -> bool:
     def one(i):
         if not ID_RE.match(i) or not (m := _load(i)):
@@ -581,6 +594,45 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
         return _send(h, 200, {"jobs": [_public(m) for m in _all()], "worker_seen": _worker_seen(), "now": int(time.time())})
     if rest == "jobs" and method == "POST":
         return _send(h, 200, _public(_create(_json_body(h))))
+    if rest == "corrections" and method == "GET":
+        return _send(h, 200, {"rules": _corr_load()})
+    if rest == "corrections" and method == "POST":
+        b = _json_body(h)
+        with _SUBJ_LOCK:
+            rules = _corr_load()
+            add = b.get("add") if isinstance(b.get("add"), dict) else None
+            if add:
+                wrong, right = str(add.get("wrong", "")).strip()[:60], str(add.get("right", "")).strip()[:80]
+                if not wrong or wrong.lower() == right.lower():
+                    raise Http(400, "Nothing to correct.")
+                rules = [r for r in rules if r["wrong"].lower() != wrong.lower()] + [{"wrong": wrong, "right": right}]
+            if isinstance(b.get("remove"), str):
+                rules = [r for r in rules if r["wrong"].lower() != b["remove"].strip().lower()]
+            rules = rules[-500:]
+            _ensure_base()
+            _atomic(_corr_file(), json.dumps(rules, ensure_ascii=False).encode("utf-8"))
+        return _send(h, 200, {"rules": rules})
+    if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/transcript", rest)) and method == "PUT":
+        md = _raw_body(h, 8 * 1024 ** 2)
+        try:
+            md.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Http(400, "The transcript must be UTF-8 text.")
+        _need_space(len(md))
+        i = mm.group(1)
+        with _joblock(i):
+            m = one(i)
+            if m["status"] != "done":
+                raise Http(409, "The transcript is not ready yet.")
+            if m.get("polish") == "working":
+                raise Http(409, "The transcript is being polished right now. Try again in a moment.")
+            raw = _dir(i) / "transcript.raw.md"
+            if not raw.exists() and (_dir(i) / "transcript.md").exists():
+                shutil.copyfile(_dir(i) / "transcript.md", raw)
+            _atomic(_dir(i) / "transcript.md", md)
+            m["edited"] = int(time.time())
+            _save(m)
+        return _send(h, 200, _public(m))
     if rest == "search" and method == "GET":
         return _send(h, 200, {"results": _search(str((q.get("q") or [""])[0])[:100])})
     if rest == "subjects" and method == "GET":

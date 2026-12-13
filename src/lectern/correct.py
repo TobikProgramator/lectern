@@ -13,6 +13,17 @@ from .glossary import HOME
 
 RULES_FILE = HOME / "corrections.txt"
 _cache: dict = {"mtime": None, "rules": []}
+_remote: list = []  # rules taught on the phone (tap a word, fix it), synced from the server by the worker
+
+
+def set_remote(rules: list[dict]) -> None:
+    global _remote
+    out = []
+    for r in rules[:500]:
+        wrong, right = str(r.get("wrong", "")).strip(), str(r.get("right", "")).strip()
+        if wrong:
+            out.append((re.compile(rf"(?<!\w){re.escape(wrong)}(?!\w)", re.IGNORECASE), right))
+    _remote = out
 
 
 def _strip(s: str) -> str:
@@ -36,9 +47,18 @@ def load_rules() -> list[tuple[re.Pattern, str]]:
     return _cache["rules"]
 
 
+def _keep_case(right: str):
+    def rep(m):  # "Šeptej" at the start of a sentence becomes "Šeptem", not "šeptem"
+        w = m.group(0)
+        if right and w[:1].isupper() and right[:1].islower():
+            return right[0].upper() + right[1:]
+        return right
+    return rep
+
+
 def apply_rules(text: str) -> str:
-    for pat, right in load_rules():
-        text = pat.sub(right, text)
+    for pat, right in load_rules() + _remote:
+        text = pat.sub(_keep_case(right), text)
     return text
 
 

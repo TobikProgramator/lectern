@@ -248,6 +248,20 @@ def _last_line(e: BaseException) -> str:
     return lines[-1] if lines else type(e).__name__
 
 
+_CORR_AT = [0.0]
+
+
+def sync_corrections(api: Api) -> None:
+    """Fetches the corrections taught on the phone (at most every 30 s); they apply to live and final transcripts."""
+    if time.time() - _CORR_AT[0] < 30:
+        return
+    _CORR_AT[0] = time.time()
+    try:
+        correct.set_remote((api.json("GET", "/corrections") or {}).get("rules", []))
+    except (OSError, ValueError):
+        pass
+
+
 def run_round(api: Api, cfg: dict, wait: bool = False) -> int:
     """Processes everything that is waiting. Returns the number of jobs processed."""
     n = 0
@@ -258,6 +272,7 @@ def run_round(api: Api, cfg: dict, wait: bool = False) -> int:
             return n
         if not isinstance(job, dict):
             raise ValueError("the server sent an unexpected job shape")
+        sync_corrections(api)
         if job.get("task") == "slides":
             try:
                 handle_slides(api, job)

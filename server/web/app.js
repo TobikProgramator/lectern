@@ -457,6 +457,7 @@ function toggleMenu() {
   const m = el("div", { id: "menu", class: "menu-scrim", onclick: (e) => { if (e.target === m) m.remove(); } },
     el("nav", { class: "menu", "aria-label": "Menu" },
       el("a", { href: "#/add", onclick: () => m.remove() }, "Add a file"),
+      el("a", { href: "#/corrections", onclick: () => m.remove() }, "Corrections"),
       el("a", { href: "#/check", onclick: () => m.remove() }, "Phone check")));
   document.body.append(m);
 }
@@ -999,7 +1000,7 @@ function drawDone(j, md, notes, tab) {
         el("button", { class: "btn key wide", onclick: () => copy(NOTES_PROMPT + md, "Copied with the instructions. Paste it into your notes assistant.") }, "Copy for notes assistant"),
         el("button", { class: "btn soft", onclick: () => copy(md, "Transcript copied.") }, "Transcript only"),
         el("button", { class: "btn soft", onclick: () => share(md, name + "-transcript.md") }, "Share")),
-      marksStrip(j), transcript(md, j.marks || [])]
+      marksStrip(j), el("p", { class: "hint tap-hint" }, "Tap a word to fix it."), transcript(md, j.marks || [])]
     : [el("div", { class: "actions" },
         el("button", { class: "btn soft", onclick: () => copy(notes, "Notes copied.") }, "Copy"),
         el("button", { class: "btn soft", onclick: () => editNotes(j, md, notes) }, "Edit")),
@@ -1008,6 +1009,107 @@ function drawDone(j, md, notes, tab) {
     j.polish === "working" ? el("p", { class: "hint" }, "Polishing grammar and spelling. The text updates when it's done.") : null,
     tabsFor(j, md, notes, tab), ...body);
   applyFind();
+  document.querySelector(".reading:not(.notes)")?.addEventListener("click", (ev) => onWordTap(ev, j, md, notes));
+}
+
+// ---------- corrections list ----------
+async function viewCorrections() {
+  FX.reading(false);
+  const list = el("div");
+  render(bar("Corrections"), el("p", { class: "meta" }, "Applied to every new transcript, live and final. Add them by tapping a word in a transcript."), list);
+  async function load() {
+    try {
+      const { rules } = await api("/corrections");
+      list.replaceChildren(...(rules.length ? [el("div", { class: "panel" }, rules.slice().reverse().map((r) => el("div", { class: "row" },
+        el("span", {}, el("span", { class: "subj-meta" }, r.wrong), "  \u2192  ", r.right),
+        el("button", { class: "chip", "aria-label": `Remove ${r.wrong}`, onclick: async () => {
+          try { await api("/corrections", { method: "POST", headers: jsonH, body: JSON.stringify({ remove: r.wrong }) }); load(); } catch (e) { toast(e.message); }
+        } }, "Remove"))))] : [el("p", { class: "empty" }, "No corrections yet. Tap a word in any transcript to fix it.")]));
+    } catch (e) { list.replaceChildren(offlineNote(e)); }
+  }
+  load();
+}
+
+// ---------- tap a word to fix it ----------
+const WORD_CH = /[\p{L}\p{N}'\u2019-]/u;
+function wordAt(ev) {
+  let node, off;
+  if (document.caretRangeFromPoint) { const r = document.caretRangeFromPoint(ev.clientX, ev.clientY); if (!r) return null; node = r.startContainer; off = r.startOffset; }
+  else if (document.caretPositionFromPoint) { const c = document.caretPositionFromPoint(ev.clientX, ev.clientY); if (!c) return null; node = c.offsetNode; off = c.offset; }
+  if (!node || node.nodeType !== 3) return null;
+  const para = node.parentElement && node.parentElement.closest(".min p");
+  if (!para) return null;
+  const t = node.nodeValue;
+  let a = off, b = off;
+  while (a > 0 && WORD_CH.test(t[a - 1])) a--;
+  while (b < t.length && WORD_CH.test(t[b])) b++;
+  if (a === b) return null;
+  const pre = document.createRange(); pre.setStart(para, 0); pre.setEnd(node, a);
+  return { para, word: t.slice(a, b), offset: pre.toString().length, t0: +para.parentElement.dataset.t };
+}
+function mdBlocks(md) {  // where each timestamp block's text starts in the markdown
+  const out = new Map(), re = /\[(\d\d):(\d\d):(\d\d)\]\n([^[]*)/g;
+  let m;
+  while ((m = re.exec(md))) {
+    const lead = m[4].length - m[4].trimStart().length;
+    out.set(+m[1] * 3600 + +m[2] * 60 + +m[3], m.index + m[0].length - m[4].length + lead);
+  }
+  return out;
+}
+function wordRe(word) { return new RegExp(`(?<![\\p{L}\\p{N}])${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "giu"); }
+function keepCase(found, right) { return found[0] === found[0].toUpperCase() && found[0] !== found[0].toLowerCase() && right ? right[0].toUpperCase() + right.slice(1) : right; }
+function bodyStart(md) { const h = md.match(/^---[\s\S]*?\n---\n/); return h ? h[0].length : 0; }
+function countWord(md, word) { return (md.slice(bodyStart(md)).match(wordRe(word)) || []).length; }
+function onWordTap(ev, j, md, notes) {
+  if (window.getSelection && String(window.getSelection()).length) return;  // selecting text, not tapping
+  const hit = wordAt(ev);
+  if (!hit) return;
+  if (j.polish === "working") { toast("The transcript is being polished. Try again in a moment."); return; }
+  const count = countWord(md, hit.word);
+  const text = hit.para.textContent, a = hit.offset, b = a + hit.word.length;
+  const ctx = el("p", { class: "fix-ctx" }, (a > 50 ? "\u2026" : "") + text.slice(Math.max(0, a - 50), a), el("mark", {}, hit.word), text.slice(b, b + 50) + (b + 50 < text.length ? "\u2026" : ""));
+  const input = el("input", { type: "text", "aria-label": "Correct spelling", autocapitalize: "off", autocorrect: "off", spellcheck: "false", enterkeyhint: "done" });
+  input.value = hit.word;
+  const all = el("input", { type: "checkbox", checked: count > 1 });
+  const always = el("input", { type: "checkbox" });  // off by default: a rule like "místa → místo" would break correct text elsewhere
+  const alwaysText = el("span", {});
+  const syncAlways = () => { alwaysText.textContent = `Always replace \u201c${hit.word}\u201d with \u201c${input.value.trim() || "\u2026"}\u201d in future transcripts`; };
+  const close = () => sheet.remove();
+  const save = el("button", { class: "btn key", type: "submit" }, "Fix");
+  const sheet = el("div", { class: "sheet-scrim", onclick: (e) => { if (e.target === sheet) close(); } },
+    el("form", { class: "sheet", role: "dialog", "aria-label": "Fix a word", onsubmit: async (e) => {
+      e.preventDefault();
+      const nw = input.value.trim();
+      if (!nw || nw === hit.word) return close();
+      let out = null;
+      if (all.checked) {
+        const st = bodyStart(md);
+        out = md.slice(0, st) + md.slice(st).replace(wordRe(hit.word), (f) => keepCase(f, nw));
+      } else {
+        const pos = mdBlocks(md).get(hit.t0);
+        if (pos != null && md.substr(pos + a, hit.word.length) === hit.word) out = md.slice(0, pos + a) + nw + md.slice(pos + b);
+      }
+      if (!out) { toast("Couldn't find that word in the transcript."); return; }
+      save.disabled = true;
+      try {
+        await api(`/jobs/${j.id}/transcript`, { method: "PUT", headers: { "Content-Type": "text/markdown; charset=utf-8" }, body: out });
+        if (always.checked) await api("/corrections", { method: "POST", headers: jsonH, body: JSON.stringify({ add: { wrong: hit.word, right: nw } }) });
+      } catch (err) { toast(err.message, 4000); save.disabled = false; return; }
+      close();
+      const y = window.scrollY;
+      drawDone(j, out, notes, "transcript");
+      window.scrollTo(0, y);
+      toast(always.checked ? "Fixed. Future transcripts will get it right too." : "Fixed.");
+    } },
+      el("h2", { class: "sheet-t" }, "Fix word"), ctx, input,
+      count > 1 ? el("label", { class: "check-row" }, all, `All ${count} in this lecture`) : null,
+      el("label", { class: "check-row" }, always, alwaysText),
+      el("p", { class: "hint" }, "Use \u201calways\u201d for names and words that are never right, not for real words that were just misheard here."),
+      el("div", { class: "actions" }, el("button", { class: "btn soft", type: "button", onclick: close }, "Cancel"), save)));
+  input.addEventListener("input", syncAlways);
+  syncAlways();
+  document.body.append(sheet);
+  input.focus(); input.select();
 }
 function editNotes(j, md, notes) {
   const ta = el("textarea", { rows: 14, placeholder: "Paste the notes your assistant made from the transcript." });
@@ -1087,6 +1189,7 @@ function route() {
   if (h === "#/add") return viewUpload();
   if (h === "#/check") return viewCheck();
   if (h === "#/subjects") return viewSubjects();
+  if (h === "#/corrections") return viewCorrections();
   const sj = h.match(/^#\/subject\/(.+)$/);
   if (sj) return viewSubject(decodeURIComponent(sj[1]));
   const nm = h.match(/^#\/name\/([0-9a-f]{32})$/);

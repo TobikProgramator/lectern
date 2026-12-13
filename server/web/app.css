@@ -295,3 +295,18 @@ main > .day:first-of-type, .topbar + .day { margin-top: 14px; }
 .topbar-title { font-size: 18px; }
 .chip { transition: background-color .15s; }
 .chip:active { background: var(--surface3); }
+
+/* tap a word to fix it */
+.reading .min p { cursor: text; -webkit-touch-callout: none; }
+.tap-hint { margin: 0 4px 10px; font-size: 13px; }
+.sheet-scrim { position: fixed; inset: 0; z-index: 7; background: rgba(8, 9, 11, .6); }
+.sheet { position: absolute; left: 16px; right: 16px; top: calc(env(safe-area-inset-top) + 64px); max-width: 520px; margin: 0 auto;
+  display: grid; gap: 14px; padding: 20px 18px 18px; border-radius: 24px; background: var(--surface2); animation: bubbleIn .22s ease-out both; }
+.sheet-t { margin: 0; font: 600 18px var(--display); }
+.fix-ctx { font: 15px/1.55 var(--sans); color: var(--muted); }
+.fix-ctx mark { color: var(--ink); }
+.sheet input[type=text] { background: var(--bg); }
+.check-row { display: flex; align-items: center; gap: 12px; font-size: 15px; color: var(--ink); grid-template-columns: none; }
+.check-row input { width: 20px; height: 20px; accent-color: var(--accent); margin: 0; }
+.sheet .actions { margin: 4px 0 0; }
+.sheet { box-shadow: 0 20px 50px -20px rgba(0, 0, 0, .8); }  /* a dialog with text stays solid, also on iPhone */
