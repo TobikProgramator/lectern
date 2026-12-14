@@ -31,6 +31,48 @@ function el(tag, attrs = {}, ...kids) {
   for (const c of kids.flat()) if (c != null && c !== false) n.append(c.nodeType ? c : String(c));
   return n;
 }
+// One icon set (24px grid, 1.8px rounded strokes) instead of shapes drawn in CSS.
+const SVGNS = "http://www.w3.org/2000/svg";
+const ICONS = {
+  menu: [["path", { d: "M4 7h16M4 12h16M4 17h16" }]],
+  search: [["circle", { cx: 11, cy: 11, r: 6.5 }], ["path", { d: "M16 16l4.5 4.5" }]],
+  back: [["path", { d: "M14.5 5.5L8 12l6.5 6.5" }]],
+  next: [["path", { d: "M9.5 5.5L16 12l-6.5 6.5" }]],
+  trash: [["path", { d: "M4.5 7h15M9.5 7V4.8h5V7M6.5 7l1 12.2a1.6 1.6 0 0 0 1.6 1.3h5.8a1.6 1.6 0 0 0 1.6-1.3l1-12.2M10 11v6M14 11v6" }]],
+  plus: [["path", { d: "M12 5v14M5 12h14" }]],
+  flag: [["path", { d: "M6 21V4M6 4.6c4-2 6 2 10 0v8.6c-4 2-6-2-10 0" }]],
+  pause: [["rect", { x: 6.5, y: 5, width: 3.6, height: 14, rx: 1.2 }], ["rect", { x: 13.9, y: 5, width: 3.6, height: 14, rx: 1.2 }]],
+  play: [["path", { d: "M8 5.6v12.8a.8.8 0 0 0 1.2.7l10-6.4a.8.8 0 0 0 0-1.4l-10-6.4A.8.8 0 0 0 8 5.6z" }]],
+  stop: [["rect", { x: 6, y: 6, width: 12, height: 12, rx: 2.6 }]],
+  doc: [["path", { d: "M7 3.5h6.8L18.5 8v11a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5z" }], ["path", { d: "M13.5 3.7V8.2h4.6M8.8 12.5h6.4M8.8 16h4.4" }]],
+  notes: [["path", { d: "M7 3.5h10A1.5 1.5 0 0 1 18.5 5v14a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5z" }], ["path", { d: "M8.8 8.5h6.4M8.8 12h6.4M8.8 15.5h3.8" }]],
+};
+function icon(name, cls = "") {
+  const svg = document.createElementNS(SVGNS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", `ic ${cls}`.trim());
+  svg.setAttribute("aria-hidden", "true");
+  for (const [tag, attrs] of ICONS[name] || []) {
+    const n = document.createElementNS(SVGNS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    svg.append(n);
+  }
+  return svg;
+}
+// Every subject gets its own colour (from its name), so lectures can be told apart at a glance.
+const SUBJECT_COLORS = ["#79c0ff", "#c3a6ff", "#f59bb8", "#6fd9cf", "#ffb088", "#b7d97a"];
+function subjectColor(name) {
+  if (!name) return null;
+  let h = 0;
+  for (const c of name.toLowerCase()) h = (h * 31 + c.codePointAt(0)) >>> 0;
+  return SUBJECT_COLORS[h % SUBJECT_COLORS.length];
+}
+function tint(node, subject) {
+  const c = subjectColor(subject);
+  if (c) node.style.setProperty("--c", c);
+  return node;
+}
+
 async function api(path, opts = {}) {
   const r = await fetch(API + path, { cache: "no-store", ...opts, headers: { "X-Lectern": "1", ...(opts.headers || {}) } });
   if (r.status === 204) return null;
@@ -93,11 +135,11 @@ function offlineNote(e) {
 // Top bar shared by every screen: round back button, centred title, optional round action on the right.
 function bar(title, right, backHref = "#/") {
   return el("header", { class: "topbar" },
-    el("a", { class: "round", href: backHref, "aria-label": "Back" }, el("span", { class: "chev", "aria-hidden": "true" })),
+    el("a", { class: "round", href: backHref, "aria-label": "Back" }, icon("back")),
     el("h1", { class: "topbar-title" }, title),
     right || el("span", { class: "round-spacer", "aria-hidden": "true" }));
 }
-const trashBtn = (j) => el("button", { class: "round danger-round", "aria-label": "Delete lecture", onclick: () => remove(j) }, el("span", { class: "trash", "aria-hidden": "true" }));
+const trashBtn = (j) => el("button", { class: "round danger-round", "aria-label": "Delete lecture", onclick: () => remove(j) }, icon("trash"));
 
 // ---------- recordings on the phone (IndexedDB): nothing is lost, even if the app crashes ----------
 const DB = (() => {
@@ -466,7 +508,7 @@ async function viewHome() {
   heroBox.hidden = true;
   listBox = el("section", { class: "recent", "aria-label": "Lectures" });
   searchQ = "";
-  const searchBar = el("div", { class: "searchbar" }, el("span", { class: "search-ico", "aria-hidden": "true" }),
+  const searchBar = el("div", { class: "searchbar" }, icon("search", "search-ic"),
     el("input", { type: "search", placeholder: "Search lectures, notes, subjects", "aria-label": "Search", enterkeyhint: "search", autocomplete: "off", oninput: onSearch }));
   render(menuBar("Lectern"), searchBar, heroBox, listBox);
   drawHero();
@@ -491,11 +533,11 @@ function drawHero() {
     el("div", { class: "meter", "aria-hidden": "true" }, el("span", { id: "lvl" })),
     liveBox(),
     el("div", { class: "controls" },
-      rec ? el("button", { class: "btn soft", onclick: recPause }, el("span", { class: "i-pause", "aria-hidden": "true" }), "Pause")
-        : el("button", { class: "btn key", onclick: recResume }, el("span", { class: "i-play", "aria-hidden": "true" }), "Resume"),
-      el("button", { class: "btn soft", onclick: lvMark, "aria-label": "Mark this moment" }, el("span", { class: "i-flag", "aria-hidden": "true" }), "Mark"),
+      rec ? el("button", { class: "btn soft", onclick: recPause }, icon("pause", "fill"), "Pause")
+        : el("button", { class: "btn key", onclick: recResume }, icon("play", "fill"), "Resume"),
+      el("button", { class: "btn soft", onclick: lvMark, "aria-label": "Mark this moment" }, icon("flag"), "Mark"),
       el("button", { class: "btn stop", onclick: () => confirm("Stop recording and prepare it for sending?") && recStop() },
-        el("span", { class: "i-stop", "aria-hidden": "true" }), "Stop")),
+        icon("stop", "fill"), "Stop")),
     el("p", { class: "hint" }, "Keep the app open and the screen on. Saved on your phone and sent to your Mac as you speak."),
     anchor);
   lvRender();
@@ -512,10 +554,12 @@ function dayLabel(iso) {
 function jobCard(j, inSubject = false) {
   const busy = j.status === "uploading" || j.status === "transcribing" || j.status === "queued";
   return el("a", { class: "card job", href: `#/j/${j.id}` },
-    el("span", { class: "doc-ico" + (j.has_notes ? " notes" : "") + (busy ? " busy" : "") , "aria-hidden": "true" }),
+    tint(el("span", { class: "tile" + (busy ? " busy" : ""), "aria-hidden": "true" }, icon(j.has_notes ? "notes" : "doc")), j.subject),
     el("div", { class: "job-main" },
       el("p", { class: "title" }, titleOf(j)),
-      el("p", { class: "meta" }, [inSubject ? shortDate(j.date) : j.subject, titleOf(j).includes(timeOf(j)) ? null : timeOf(j), dur(j.duration_s)].filter(Boolean).join("  \u00b7  ") || "\u00a0")),
+      el("p", { class: "meta" },
+        !inSubject && j.subject ? tint(el("span", { class: "subj-tag" }, j.subject), j.subject) : null,
+        [inSubject ? shortDate(j.date) : null, titleOf(j).includes(timeOf(j)) ? null : timeOf(j), dur(j.duration_s)].filter(Boolean).map((x, i) => (i || (!inSubject && j.subject) ? "  \u00b7  " : "") + x).join("") || "\u00a0")),
     j.status === "done" && !j.has_notes ? null : el("span", { class: "st " + j.status }, j.has_notes ? "Notes" : statusText(j)));
 }
 async function refreshList() {
@@ -609,7 +653,7 @@ async function runSearch() {
 // ---------- subjects ----------
 const jsonH = { "Content-Type": "application/json" };
 function menuBar(title) {  // top-level screens: menu, title, Mac status
-  const menuBtn = el("button", { class: "round", "aria-label": "Menu", onclick: toggleMenu }, el("span", { class: "burger", "aria-hidden": "true" }));
+  const menuBtn = el("button", { class: "round", "aria-label": "Menu", onclick: toggleMenu }, icon("menu"));
   return el("header", { class: "topbar" }, menuBtn, el("h1", { class: "topbar-title" }, title), macStatusBtn());
 }
 async function viewSubjects() {
@@ -625,16 +669,16 @@ async function viewSubjects() {
       await api(`/subjects/${encodeURIComponent(n)}/terms`, { method: "POST", headers: jsonH, body: JSON.stringify({ add: [] }) });
       location.hash = `#/subject/${encodeURIComponent(n)}`;
     } catch (e) { toast(e.message); }
-  } }, input, el("button", { class: "add-btn", type: "submit", "aria-label": "Add subject" }, el("span", { class: "plus", "aria-hidden": "true" })));
+  } }, input, el("button", { class: "add-btn", type: "submit", "aria-label": "Add subject" }, icon("plus")));
   render(menuBar("Subjects"), list, el("h2", { class: "day" }, "Add a subject"), form);
   api("/jobs").then(updateMac).catch(() => updateMac(null));
   try {
     const d = await api("/subjects");
     list.replaceChildren(...(d.subjects.length ? d.subjects.map((x) => el("a", { class: "card", href: `#/subject/${encodeURIComponent(x.name)}` },
-      el("span", { class: "avatar", "aria-hidden": "true" }, x.name.slice(0, 1).toUpperCase()),
+      tint(el("span", { class: "avatar", "aria-hidden": "true" }, x.name.slice(0, 1).toUpperCase()), x.name),
       el("div", { class: "job-main" }, el("p", { class: "title" }, x.name),
         el("p", { class: "subj-meta" }, [`${x.lectures} lecture${x.lectures === 1 ? "" : "s"}`, x.terms ? `${x.terms} terms` : null, x.slides ? `${x.slides} slide file${x.slides === 1 ? "" : "s"}` : null].filter(Boolean).join("  \u00b7  "))),
-      el("span", { class: "chev-r", "aria-hidden": "true" })))
+      icon("next", "chev-r-ic")))
       : [el("p", { class: "empty" }, "Subjects appear when you name your lectures. Add one below to attach slides before the first lecture.")]));
   } catch (e) { list.replaceChildren(offlineNote(e)); }
 }
@@ -657,7 +701,7 @@ async function viewSubject(name) {
       const t = termInput.value.trim();
       if (!t) return;
       try { await api(`/subjects/${enc}/terms`, { method: "POST", headers: jsonH, body: JSON.stringify({ add: [t] }) }); load(); } catch (e) { toast(e.message); }
-    } }, termInput, el("button", { class: "add-btn", type: "submit", "aria-label": "Add term" }, el("span", { class: "plus", "aria-hidden": "true" })));
+    } }, termInput, el("button", { class: "add-btn", type: "submit", "aria-label": "Add term" }, icon("plus")));
     const terms = el("div", { class: "panel" },
       el("p", { class: "hint" }, "Words your Mac should recognise in this subject. Built from your slides; add or remove freely."),
       d.terms.length ? el("div", { class: "chips" }, [...d.terms.slice(0, showAll ? 999 : 12).map((t) => el("button", { class: "chip", "aria-label": `Remove ${t}`, onclick: async () => {
@@ -975,9 +1019,23 @@ function tabsFor(j, md, notes, tab) {
     el("button", { role: "tab", "aria-selected": String(tab === "notes"), onclick: () => drawDone(j, md, notes, "notes") },
       "Notes", notes ? el("span", { class: "has", "aria-label": "saved" }) : null));
 }
+function timeline(j) {  // the whole lecture as a bar: marks as flags, tap anywhere to jump there
+  const total = j.duration_s || 0;
+  if (total < 20) return null;
+  const bar = el("div", { class: "tl-track" });
+  for (const t of j.marks || []) {
+    const m = el("span", { class: "tl-mark" });
+    m.style.setProperty("--x", `${Math.min(100, (100 * t) / total)}%`);
+    bar.append(m);
+  }
+  const box = tint(el("div", { class: "timeline", role: "slider", "aria-label": "Jump in the transcript", "aria-valuemin": "0", "aria-valuemax": String(Math.round(total)), tabindex: "0",
+    onclick: (ev) => { const r = bar.getBoundingClientRect(); scrollToT(Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * total); } },
+    el("span", { class: "tl-t" }, "0:00"), bar, el("span", { class: "tl-t" }, hms(total))), j.subject);
+  return box;
+}
 function marksStrip(j) {
   if (!j.marks || !j.marks.length) return null;
-  return el("div", { class: "chips", "aria-label": "Marked moments", style: null }, j.marks.map((t) => el("button", { class: "chip mark", onclick: () => scrollToT(t) }, `\u2691 ${hms(t)}`)));
+  return el("div", { class: "chips", "aria-label": "Marked moments", style: null }, j.marks.map((t) => el("button", { class: "chip mark", onclick: () => scrollToT(t) }, icon("flag", "sm"), hms(t))));
 }
 function scrollToT(t) {
   const rows = [...document.querySelectorAll(".min[data-t]")].filter((r) => +r.dataset.t <= t);
@@ -1000,7 +1058,7 @@ function drawDone(j, md, notes, tab) {
         el("button", { class: "btn key wide", onclick: () => copy(NOTES_PROMPT + md, "Copied with the instructions. Paste it into your notes assistant.") }, "Copy for notes assistant"),
         el("button", { class: "btn soft", onclick: () => copy(md, "Transcript copied.") }, "Transcript only"),
         el("button", { class: "btn soft", onclick: () => share(md, name + "-transcript.md") }, "Share")),
-      marksStrip(j), el("p", { class: "hint tap-hint" }, "Tap a word to fix it."), transcript(md, j.marks || [])]
+      timeline(j), marksStrip(j), el("p", { class: "hint tap-hint" }, "Tap a word to fix it."), transcript(md, j.marks || [])]
     : [el("div", { class: "actions" },
         el("button", { class: "btn soft", onclick: () => copy(notes, "Notes copied.") }, "Copy"),
         el("button", { class: "btn soft", onclick: () => editNotes(j, md, notes) }, "Edit")),
@@ -1011,6 +1069,19 @@ function drawDone(j, md, notes, tab) {
   applyFind();
   document.querySelector(".reading:not(.notes)")?.addEventListener("click", (ev) => onWordTap(ev, j, md, notes));
 }
+
+// iOS leaves fixed elements (the dock) shifted up after the keyboard closes on a short page; hide the dock while
+// typing and put the viewport back afterwards.
+const isField = (t) => t && t.matches && t.matches("input[type=text], input[type=search], input:not([type]), textarea");
+document.addEventListener("focusin", (e) => { if (isField(e.target)) document.body.classList.add("typing"); });
+document.addEventListener("focusout", (e) => {
+  if (!isField(e.target)) return;
+  setTimeout(() => {
+    if (isField(document.activeElement)) return;
+    document.body.classList.remove("typing");
+    window.scrollTo(window.scrollX, window.scrollY);  // makes iOS recompute the layout viewport
+  }, 120);
+});
 
 // ---------- corrections list ----------
 async function viewCorrections() {

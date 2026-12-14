@@ -12,6 +12,16 @@
 <meta name="description" content="Record a lecture, get a transcript, turn it into notes.">
 <link rel="manifest" href="/lectern/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/lectern/icon-180.png">
+<link rel="apple-touch-startup-image" media="(device-width: 440px) and (device-height: 956px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/lectern/splash-1320x2868.png">
+<link rel="apple-touch-startup-image" media="(device-width: 402px) and (device-height: 874px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/lectern/splash-1206x2622.png">
+<link rel="apple-touch-startup-image" media="(device-width: 430px) and (device-height: 932px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/lectern/splash-1290x2796.png">
+<link rel="apple-touch-startup-image" media="(device-width: 393px) and (device-height: 852px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/lectern/splash-1179x2556.png">
+<link rel="apple-touch-startup-image" media="(device-width: 428px) and (device-height: 926px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/lectern/splash-1284x2778.png">
+<link rel="apple-touch-startup-image" media="(device-width: 390px) and (device-height: 844px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/lectern/splash-1170x2532.png">
+<link rel="apple-touch-startup-image" media="(device-width: 375px) and (device-height: 812px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/lectern/splash-1125x2436.png">
+<link rel="apple-touch-startup-image" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/lectern/splash-1242x2688.png">
+<link rel="apple-touch-startup-image" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" href="/lectern/splash-828x1792.png">
+<link rel="apple-touch-startup-image" media="(device-width: 375px) and (device-height: 667px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" href="/lectern/splash-750x1334.png">
 <link rel="icon" href="/lectern/icon-192.png">
 <link rel="stylesheet" href="/lectern/app.css">
 <title>Lectern</title>
@@ -20,9 +30,9 @@
 <canvas id="fx" aria-hidden="true"></canvas>
 <main id="app"><p class="empty">Loading…</p></main>
 <nav id="dock" hidden aria-label="Main">
-  <a class="dock-item" id="dock-lectures" href="#/"><span class="dock-ico ico-list" aria-hidden="true"></span><span>Lectures</span></a>
+  <a class="dock-item" id="dock-lectures" href="#/"><svg class="ic dock-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 6.5h11M8.5 12h11M8.5 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/></svg><span>Lectures</span></a>
   <button id="fab" aria-label="Start recording"><span class="dot"></span></button>
-  <a class="dock-item" id="dock-subjects" href="#/subjects"><span class="dock-ico ico-grid" aria-hidden="true"></span><span>Subjects</span></a>
+  <a class="dock-item" id="dock-subjects" href="#/subjects"><svg class="ic dock-ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></svg><span>Subjects</span></a>
 </nav>
 <a id="recpill" href="#/" hidden aria-label="Back to the recording"><span class="beacon"></span><span>00:00</span></a>
 <div id="toast" role="status" aria-live="polite"></div>
