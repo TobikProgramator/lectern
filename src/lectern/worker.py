@@ -195,7 +195,7 @@ def process(api: Api, job: dict, cfg: dict) -> None:
         md = output.markdown(r["segments"], meta)
         api.json("POST", f"/worker/jobs/{i}/result", md.encode(), ctype="text/markdown; charset=utf-8", timeout=120,
                  query={"duration_s": round(r["duration_s"], 1), "took_s": round(r["took_s"], 1), "model": r["model"],
-                        "delete_audio": 1})
+                        "delete_audio": 0})  # kept on the server for playback; the user can delete it per lecture
         if live.POLISHER:  # the raw transcript is already in the app; the polished one replaces it when ready
             threading.Thread(target=polish_final, args=(api, i, r["segments"], meta), daemon=True, name="polish-final").start()
     live.cleanup(i)

@@ -290,6 +290,49 @@ def _stream_audio(h, m: dict) -> bool:
     return True
 
 
+MEDIA_TYPES = {"webm": "audio/webm", "m4a": "audio/mp4", "mp4": "audio/mp4", "m4v": "video/mp4", "mov": "video/quicktime",
+               "mp3": "audio/mpeg", "wav": "audio/wav", "aac": "audio/aac", "ogg": "audio/ogg", "oga": "audio/ogg",
+               "opus": "audio/ogg", "caf": "audio/x-caf", "flac": "audio/flac", "3gp": "audio/3gpp", "amr": "audio/amr"}
+
+
+def _play_audio(h, m: dict, head: bool) -> bool:
+    """Playback for the owner's browser: the media type and full byte ranges (Safari asks for bytes=0-1 first)."""
+    f = _audio(m)
+    if m.get("audio_deleted") or not f.exists():
+        raise Http(410, "The recording has been deleted.")
+    size = f.stat().st_size
+    start, end = 0, size - 1
+    rh = h.headers.get("Range", "")
+    if rh:
+        rng = re.fullmatch(r"bytes=(\d{0,15})-(\d{0,15})", rh.strip())
+        if not rng or (not rng.group(1) and not rng.group(2)):
+            return _send(h, 416, b"", headers={"Content-Range": f"bytes */{size}"})
+        a, b = rng.groups()
+        if a:
+            start, end = int(a), min(int(b), size - 1) if b else size - 1
+        else:  # the last N bytes
+            start, end = max(0, size - int(b)), size - 1
+        if start >= size or start > end:
+            return _send(h, 416, b"", headers={"Content-Range": f"bytes */{size}"})
+    h.send_response(206 if rh else 200)
+    h.send_header("Content-Type", MEDIA_TYPES.get(m.get("ext", ""), "application/octet-stream"))
+    h.send_header("Content-Length", str(end - start + 1))
+    h.send_header("Accept-Ranges", "bytes")
+    if rh:
+        h.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+    _security_headers(h)
+    h.end_headers()
+    if head:
+        return True
+    with open(f, "rb") as fh:
+        fh.seek(start)
+        left = end - start + 1
+        while left > 0 and (chunk := fh.read(min(1 << 20, left))):
+            h.wfile.write(chunk)
+            left -= len(chunk)
+    return True
+
+
 # ---------- actions ----------
 def _create(b: dict) -> dict:
     filename = os.path.basename(str(b.get("filename") or "recording"))[:120]
@@ -725,6 +768,15 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
             _save(m)
         _notify()
         return _send(h, 200, _public(m))
+    if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/audio", rest)) and method == "DELETE":  # keep the transcript, drop the sound
+        with _joblock(mm.group(1)):
+            m = one(mm.group(1))
+            if m["status"] in ("uploading", "queued", "transcribing"):
+                raise Http(409, "The recording is still needed for the transcript.")
+            _audio(m).unlink(missing_ok=True)
+            m["audio_deleted"] = True
+            _save(m)
+        return _send(h, 200, _public(m))
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/result", rest)) and method == "GET":
         f = _dir(one(mm.group(1))["id"]) / "transcript.md"
         if not f.exists():
@@ -909,6 +961,15 @@ def handle(h, method: str) -> bool:
             if h.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
                 return _send(h, 403, {"error": "Foreign origin."})
             return _route(h, method, path[len("/lectern/api/"):].strip("/"), parse_qs(split.query))
+        if (mm := re.fullmatch(r"/lectern/media/([0-9a-f]{32})", path)) and method in ("GET", "HEAD"):
+            # An <audio> element can't send X-Lectern, so media is allowed only for same-origin media requests:
+            # browsers set Sec-Fetch-* themselves and pages can't forge them; a missing header is refused.
+            if h.headers.get("Sec-Fetch-Site") != "same-origin" or h.headers.get("Sec-Fetch-Dest") not in ("audio", "video", "empty"):
+                return _send(h, 403, {"error": "Playback works only inside Lectern."})
+            m = _load(mm.group(1))
+            if not m:
+                raise Http(404, "This lecture no longer exists.")
+            return _play_audio(h, m, method == "HEAD")
         if method in ("GET", "HEAD"):
             return _static(h, path)
         return _send(h, 405, {"error": "method not allowed"})

@@ -1,154 +1,72 @@
 "use strict";
-// Subtle particles behind the content. They drift slowly; a tap ripples them, a drag gathers them, a fast swipe scatters them.
-// While recording they orbit the button and breathe with the volume. They are never above text (the canvas sits below the content).
+// Lectern background: soft contour lines that drift very slowly, like a map breathing. About 12 frames a second,
+// paused when the app is hidden and still when the system asks for reduced motion. The canvas sits below the content.
 window.FX = (() => {
-  const c = document.getElementById("fx");
-  const ctx = c.getContext("2d");
+  const cv = document.getElementById("fx");
+  const ctx = cv && cv.getContext("2d");
   const still = matchMedia("(prefers-reduced-motion: reduce)");
-  const BASE = [170, 182, 210], KEY = [143, 163, 255], REC = [255, 96, 84];
-  let W = 0, H = 0, ps = [], ripples = [], ptr = null, raf = 0, last = 0;
-  let dim = 1, dimTo = 1, level = 0, focusEl = null, recording = false;
-  // quiet zones: over text and controls particles nearly vanish, so they never cover anything
-  let zones = [], zonesAt = 0;
-  const QUIET = "main p, main h1, main h2, main h3, main li, main a, main button, main input, main textarea, main time, #recpill, #fab, .menu a";
-  function updateZones(now) {
-    if (now - zonesAt < 400) return;
-    zonesAt = now;
-    zones = [];
-    for (const n of document.querySelectorAll(QUIET)) {
-      const b = n.getBoundingClientRect();
-      if (b.width && b.bottom > -20 && b.top < H + 20) zones.push([b.left - 10, b.top - 8, b.right + 10, b.bottom + 8]);
-    }
-  }
-  function quiet(p) {
-    for (const z of zones) if (p.x > z[0] && p.x < z[2] && p.y > z[1] && p.y < z[3]) return true;
-    return false;
-  }
+  const STEP = 10, FPS = 12, SPEED = 0.045;  // field units per second: a full wave takes minutes
+  let w = 0, h = 0, t = 0, last = 0, raf = 0, dim = 1, dimTo = 1, rec = 0, recTo = 0;
 
-  function make() {
-    return { x: Math.random() * W, y: Math.random() * H, vx: 0, vy: 0, r: 0.8 + Math.random() * 1.9,
-      a: 0.3 + Math.random() * 0.4, ph: Math.random() * 6.283, sp: 0.4 + Math.random() * 0.8, acc: Math.random() < 0.1, q: 1 };
+  function field(x, y) {  // a few slow, low-frequency waves; the contour lines are its level sets
+    return Math.sin(x * 0.0061 + 7 + t) * 1.1 + Math.cos(y * 0.0049 - 4.9 + t * 0.6) * 0.9
+      + Math.sin((x + y) * 0.0037 + 1.3 - t * 0.8) * 0.8 + Math.cos((x - y * 0.6) * 0.0081 + 2.1 + t * 0.5) * 0.45
+      + Math.sin(Math.hypot(x - w * 0.82, y - h * 0.08) * 0.011 - t * 1.2) * 0.6;
   }
-  function resize() {
-    const dpr = Math.min(2, devicePixelRatio || 1);
-    W = innerWidth; H = innerHeight;
-    c.width = W * dpr; c.height = H * dpr;
+  function size() {
+    if (!ctx) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    w = innerWidth; h = innerHeight;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const n = Math.round(Math.min(170, Math.max(70, (W * H) / 4600)));
-    while (ps.length < n) ps.push(make());
-    ps.length = n;
-    if (still.matches) { zonesAt = 0; updateZones(performance.now()); draw(); }
   }
-
-  function step(k, now) {
-    const t = now * 0.00006;
-    let fx = 0, fy = 0;
-    if (focusEl) { const b = focusEl.getBoundingClientRect(); fx = b.left + b.width / 2; fy = b.top + b.height / 2; }
-    for (const p of ps) {
-      // quiet flow
-      p.vx += Math.cos(p.ph + t * 3 + p.y * 0.003) * 0.006 * p.sp * k;
-      p.vy += (Math.sin(p.ph + t * 2 + p.x * 0.003) * 0.006 - 0.0025) * p.sp * k;
-      // finger held: particles converge and swirl slightly
-      if (ptr && ptr.down) {
-        const dx = ptr.x - p.x, dy = ptr.y - p.y, d = Math.hypot(dx, dy) || 1;
-        if (d < 170) { const f = 0.045 * (1 - d / 170) * k; p.vx += (dx / d) * f - (dy / d) * f * 0.35; p.vy += (dy / d) * f + (dx / d) * f * 0.35; }
-      }
-      // ripples after a tap
-      for (const r of ripples) {
-        const dx = p.x - r.x, dy = p.y - r.y, d = Math.hypot(dx, dy) || 1, off = Math.abs(d - r.rad);
-        if (off < 22) { const f = r.str * (1 - off / 22) * 0.5 * k; p.vx += (dx / d) * f; p.vy += (dy / d) * f; }
-      }
-      // recording: a gentle orbit around the button that swells with the volume
-      if (focusEl) {
-        const dx = fx - p.x, dy = fy - p.y, d = Math.hypot(dx, dy) || 1, want = 120 + level * 70;
-        if (d < 320) { const f = (d - want) * 0.00018 * k; p.vx += (dx / d) * f - (dy / d) * 0.004 * k; p.vy += (dy / d) * f + (dx / d) * 0.004 * k; }
-      }
-      const damp = Math.pow(0.955, k);
-      p.vx *= damp; p.vy *= damp;
-      p.x += p.vx * k; p.y += p.vy * k;
-      if (p.x < -10) p.x = W + 10; else if (p.x > W + 10) p.x = -10;
-      if (p.y < -10) p.y = H + 10; else if (p.y > H + 10) p.y = -10;
-    }
-    for (const r of ripples) { r.rad += 2.6 * k; r.str *= Math.pow(0.965, k); }
-    ripples = ripples.filter((r) => r.str > 0.03 && r.rad < 320);
-    dim += (dimTo - dim) * 0.06 * k;
-  }
-
   function draw() {
-    ctx.clearRect(0, 0, W, H);
-    const boost = 1 + level * 0.9;
-    // faint links between nearby particles and to the finger: a web forms where you move
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+    const cols = Math.ceil(w / STEP) + 1, rows = Math.ceil(h / STEP) + 1;
+    const v = new Float32Array(cols * rows);
+    for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) v[j * cols + i] = field(i * STEP, j * STEP);
+    const a = dim, r = Math.round(143 + (255 - 143) * rec), g = Math.round(163 - (163 - 106) * rec), b = Math.round(255 - (255 - 90) * rec);
     ctx.lineWidth = 1;
-    for (let i = 0; i < ps.length; i++) {
-      const a = ps[i];
-      for (let k = i + 1; k < ps.length; k++) {
-        const b = ps[k], dx = a.x - b.x, dy = a.y - b.y, d2 = dx * dx + dy * dy;
-        if (d2 > 8100) continue;
-        const al = (1 - Math.sqrt(d2) / 90) * 0.2 * Math.min(a.q, b.q) * dim * (1 + level);
-        if (al < 0.01) continue;
-        ctx.strokeStyle = `rgba(${recording ? "255,140,130" : "150,170,235"},${al})`;
-        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    let k = 0;
+    for (let lv = -2.6; lv <= 2.6; lv += 0.32, k++) {
+      ctx.strokeStyle = k % 5 === 0 ? `rgba(${r}, ${g}, ${b}, ${0.3 * a})` : `rgba(170, 182, 210, ${0.13 * a})`;  // every fifth line is an index contour
+      ctx.beginPath();
+      for (let j = 0; j < rows - 1; j++) for (let i = 0; i < cols - 1; i++) {
+        const p = v[j * cols + i], q = v[j * cols + i + 1], s = v[(j + 1) * cols + i + 1], d = v[(j + 1) * cols + i];
+        const x = i * STEP, y = j * STEP, pts = [];
+        const cut = (m, n, x1, y1, x2, y2) => { if ((m < lv) !== (n < lv)) { const f = (lv - m) / (n - m); pts.push(x1 + (x2 - x1) * f, y1 + (y2 - y1) * f); } };
+        cut(p, q, x, y, x + STEP, y); cut(q, s, x + STEP, y, x + STEP, y + STEP);
+        cut(d, s, x, y + STEP, x + STEP, y + STEP); cut(p, d, x, y, x, y + STEP);
+        if (pts.length >= 4) { ctx.moveTo(pts[0], pts[1]); ctx.lineTo(pts[2], pts[3]); }
+        if (pts.length === 8) { ctx.moveTo(pts[4], pts[5]); ctx.lineTo(pts[6], pts[7]); }
       }
-      if (ptr && ptr.down) {
-        const dx = a.x - ptr.x, dy = a.y - ptr.y, d = Math.hypot(dx, dy);
-        if (d < 150) { ctx.strokeStyle = `rgba(160,180,255,${(1 - d / 150) * 0.4 * a.q})`; ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(ptr.x, ptr.y); ctx.stroke(); }
-      }
-    }
-    for (const p of ps) {
-      p.q += ((quiet(p) ? 0.12 : 1) - p.q) * 0.15;
-      const col = p.acc ? (recording ? REC : KEY) : BASE;
-      ctx.fillStyle = `rgba(${col[0]},${col[1]},${col[2]},${Math.min(0.75, p.a * p.q * dim * (p.acc ? 1.2 : 1) * boost)})`;
-      ctx.beginPath(); ctx.arc(p.x, p.y, p.r * (1 + level * 0.35), 0, 6.283); ctx.fill();
-      if (p.acc) { ctx.fillStyle = `rgba(${col[0]},${col[1]},${col[2]},${0.1 * p.q * dim})`; ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 4.5, 0, 6.283); ctx.fill(); }
-    }
-    for (const r of ripples) {
-      ctx.strokeStyle = `rgba(200,212,240,${0.09 * r.str * dim})`;
-      ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.arc(r.x, r.y, r.rad, 0, 6.283); ctx.stroke();
+      ctx.stroke();
     }
   }
-
   function loop(now) {
-    const k = Math.min(3, (now - (last || now)) / 16.67 || 1);
-    last = now;
-    updateZones(now); step(k, now); draw();
+    raf = 0;
+    if (document.hidden || still.matches) return;
+    if (now - last >= 1000 / FPS) {
+      const dt = last ? Math.min(0.25, (now - last) / 1000) : 0;
+      last = now;
+      t += dt * SPEED;
+      dim += (dimTo - dim) * 0.15;
+      rec += (recTo - rec) * 0.12;
+      draw();
+    }
     raf = requestAnimationFrame(loop);
   }
   function play() { if (!raf && !still.matches && !document.hidden) { last = 0; raf = requestAnimationFrame(loop); } }
-  function pause() { cancelAnimationFrame(raf); raf = 0; }
-
-  // touch: observed passively, scrolling and button taps are never blocked
-  addEventListener("pointerdown", (e) => { ptr = { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), down: true, vx: 0, vy: 0, lt: performance.now() }; }, { passive: true });
-  addEventListener("pointermove", (e) => {
-    if (!ptr) return;
-    const now = performance.now(), dt = Math.max(1, now - ptr.lt);
-    ptr.vx = (e.clientX - ptr.x) / dt; ptr.vy = (e.clientY - ptr.y) / dt;
-    ptr.x = e.clientX; ptr.y = e.clientY; ptr.lt = now;
-  }, { passive: true });
-  function up(cancel) {
-    if (!ptr) return;
-    const moved = Math.hypot(ptr.x - ptr.sx, ptr.y - ptr.sy), speed = Math.hypot(ptr.vx, ptr.vy);
-    if (!cancel && moved < 12 && performance.now() - ptr.t < 450) ripples.push({ x: ptr.x, y: ptr.y, rad: 4, str: 1 });
-    else if (speed > 0.6) { // swipe: particles in the way scatter along the direction of movement
-      for (const p of ps) {
-        const d = Math.hypot(p.x - ptr.x, p.y - ptr.y);
-        if (d < 180) { const f = (1 - d / 180) * Math.min(4, speed * 2.2); p.vx += ptr.vx / speed * f + (Math.random() - 0.5) * f; p.vy += ptr.vy / speed * f + (Math.random() - 0.5) * f; }
-      }
-    }
-    ptr = null;
-  }
-  addEventListener("pointerup", () => up(false), { passive: true });
-  addEventListener("pointercancel", () => up(true), { passive: true });
-  addEventListener("resize", resize);
-  addEventListener("scroll", () => (zonesAt = 0), { passive: true });
-  document.addEventListener("visibilitychange", () => (document.hidden ? pause() : play()));
-  still.addEventListener?.("change", () => (still.matches ? (pause(), draw()) : play()));
-
-  resize(); play();
+  let rt = null;
+  addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { size(); draw(); }, 150); });
+  document.addEventListener("visibilitychange", play);
+  still.addEventListener?.("change", () => { draw(); play(); });
+  size(); draw(); play();
   return {
-    reading(on) { dimTo = on ? 0.28 : 1; },
-    focus(el) { focusEl = el; },
-    level(v) { level = v; },
-    recording(on) { recording = on; if (!on) level = 0; },
+    recording(on) { recTo = on ? 1 : 0; if (still.matches) { rec = recTo; draw(); } },  // index lines warm to the recording red
+    level() {},
+    focus() {},
+    reading(on) { dimTo = on ? 0.45 : 1; if (still.matches) { dim = dimTo; draw(); } },
   };
 })();

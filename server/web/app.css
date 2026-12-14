@@ -1,7 +1,7 @@
 /* Lectern: flat, calm and dark. Soft solid surfaces, hairlines instead of shadows, one red for recording and one blue accent. */
 :root {
   --bg: #101215; --surface: #171a1f; --surface2: #1e2228; --surface3: #272c34; --line: rgba(255, 255, 255, .07);
-  --ink: #eef0f3; --muted: #8d94a1; --faint: #5f6672;
+  --ink: #eef0f3; --muted: #9aa1ad; --faint: #7a818d;
   --rec: #ff5a4f; --accent: #8fa3ff; --ok: #62d39c; --warn: #e8b44a; --err: #ff8b80; --focus: #9bbcff;
   --key: #eceff4; --key-ink: #101215;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Segoe UI", sans-serif;
@@ -335,3 +335,237 @@ main > .day:first-of-type, .topbar + .day { margin-top: 14px; }
 
 /* the dock steps aside while the keyboard is up */
 body.typing #dock { opacity: 0; pointer-events: none; }
+
+/* ===================== soft depth (dark neomorphism) =====================
+   One light source, top left. Surfaces are the background's own material, raised by a pale edge and a dark shadow;
+   wells (inputs, tracks, selected places) are pressed into it. Primary actions keep a solid colour so they stay obvious. */
+:root {
+  --n-face: linear-gradient(145deg, #1e2229, #14161a);
+  --n-flat: #16191e;
+  --n-up: -7px -7px 18px rgba(255, 255, 255, .045), 10px 12px 26px rgba(0, 0, 0, .7), inset 1px 1px 0 rgba(255, 255, 255, .07), inset -1px -1px 0 rgba(0, 0, 0, .4);
+  --n-up-sm: -4px -4px 10px rgba(255, 255, 255, .045), 5px 6px 14px rgba(0, 0, 0, .65), inset 1px 1px 0 rgba(255, 255, 255, .07);
+  --n-in: inset 4px 4px 10px rgba(0, 0, 0, .6), inset -3px -3px 8px rgba(255, 255, 255, .035);
+  --n-in-sm: inset 2px 2px 5px rgba(0, 0, 0, .6), inset -2px -2px 5px rgba(255, 255, 255, .035);
+  --n-press: inset 3px 3px 8px rgba(0, 0, 0, .6), inset -2px -2px 6px rgba(255, 255, 255, .03);
+  --n-t: box-shadow .16s ease, transform .16s ease, background-color .16s ease, color .16s ease;
+}
+
+/* raised surfaces */
+.card, .panel, .notice, .unsent, .waiting, .checks, .reading, .drop, .menu, .rec-card, .result, .sheet {
+  background: var(--n-face); box-shadow: var(--n-up); border-radius: 26px; }
+.card { margin-bottom: 14px; padding: 12px 16px 12px 12px; transition: var(--n-t); }
+.card:active { box-shadow: var(--n-press); transform: scale(.995); background: var(--n-flat); }
+@media (hover: hover) { .card:hover { transform: translateY(-1px); } .card:hover:active { transform: scale(.995); } }
+
+/* wells: icons, inputs, tracks */
+.tile, .avatar, .pdf-ico { box-shadow: var(--n-in-sm); border-radius: 16px; }
+.tile { background: color-mix(in srgb, var(--c) 9%, #111317); }
+.avatar { background: color-mix(in srgb, var(--c) 9%, #111317); }
+.searchbar input, .addrow, input[type=text], input[type=date], textarea, .seg, .tl-track, .meter, .track {
+  background: #121418; box-shadow: var(--n-in); }
+.searchbar input { height: 50px; }
+.searchbar input:focus, .addrow:focus-within, input:focus, textarea:focus { outline: none; box-shadow: var(--n-in), 0 0 0 2px rgba(155, 188, 255, .7); }
+.addrow { border-radius: 999px; }
+.addrow input[type=text] { box-shadow: none; background: transparent; }
+.addrow input[type=text]:focus { box-shadow: none; }
+.panel input[type=text], .panel input[type=date], .addrow.inset, .sheet input[type=text] { background: #121418; }
+.panel .seg, .seg { background: #121418; }
+.seg input:checked + span, .panel .seg input:checked + span { background: var(--n-face); box-shadow: var(--n-up-sm); color: var(--ink); }
+
+/* round controls and buttons: raised, and they sink when pressed */
+.round, .add-btn { background: var(--n-face); box-shadow: var(--n-up-sm); transition: var(--n-t); }
+.round:active, .add-btn:active { background: var(--n-flat); box-shadow: var(--n-press); }
+.pip.on { box-shadow: 0 0 8px rgba(98, 211, 156, .8); }
+.btn { border-radius: 16px; transition: var(--n-t); }
+.btn.soft, .btn.ghost { background: var(--n-face); box-shadow: var(--n-up-sm); }
+.btn.soft:active, .btn.ghost:active { background: var(--n-flat); box-shadow: var(--n-press); transform: none; opacity: 1; }
+.btn.key { background: linear-gradient(145deg, #f4f6f9, #d9dde4); box-shadow: var(--n-up-sm); }
+.btn.key:active { box-shadow: inset 3px 3px 7px rgba(0, 0, 0, .25); transform: none; opacity: 1; }
+.btn.stop { background: linear-gradient(145deg, #3a2224, #2a1719); color: #ff8178; box-shadow: var(--n-up-sm); }
+.btn.stop:active { box-shadow: var(--n-press); transform: none; }
+.btn.quiet { box-shadow: none; }
+.chip { background: var(--n-face); box-shadow: var(--n-up-sm); transition: var(--n-t); }
+.chip:active { background: var(--n-flat); box-shadow: var(--n-press); }
+.chip.mark { background: var(--n-face); color: var(--warn); }
+.hit { background: #121418; box-shadow: var(--n-in-sm); }
+
+/* tabs: a pressed track with a raised selection */
+.tabs { background: #121418; box-shadow: var(--n-in); padding: 5px; border-radius: 18px; }
+.tabs button { border-radius: 13px; transition: var(--n-t); }
+.tabs button[aria-selected=true] { background: var(--n-face); box-shadow: var(--n-up-sm); }
+
+/* lecture view */
+.reading { padding: 8px 20px; }
+.min + .min { border-top: 0; box-shadow: 0 -1px 0 rgba(0, 0, 0, .45), 0 -2px 0 rgba(255, 255, 255, .03); }
+.tl-track { height: 10px; border-radius: 5px; }
+.tl-mark { top: -4px; width: 8px; height: 18px; margin-left: -4px; border-radius: 4px; box-shadow: 0 2px 6px rgba(0, 0, 0, .6); }
+.timeline { margin: 6px 2px 16px; }
+
+/* recording: the clock sits in a pressed display, the live text in a well */
+.rec-card .timer { padding: 10px 26px 12px; border-radius: 22px; background: #121418; box-shadow: var(--n-in); }
+.livebox { background: #121418; box-shadow: var(--n-in); border-radius: 20px; }
+.bubble { background: var(--n-face); box-shadow: var(--n-up-sm); }
+.meter { height: 6px; border-radius: 3px; }
+.meter span { border-radius: 3px; box-shadow: 0 0 10px rgba(255, 90, 79, .6); }
+
+/* dock: a raised capsule; the current place is pressed in, the record button stands proud */
+#dock { background: var(--n-face); box-shadow: var(--n-up); height: 72px; }
+.dock-item { margin: 8px 6px; height: auto; align-self: stretch; border-radius: 22px; transition: var(--n-t); }
+.dock-item.active { background: #121418; box-shadow: var(--n-in-sm); color: var(--ink); }
+.dock-item:active { box-shadow: var(--n-press); }
+#fab { box-shadow: 0 0 0 5px #15181c, 0 0 0 6px rgba(255, 255, 255, .06), 6px 8px 18px rgba(0, 0, 0, .6), -4px -4px 12px rgba(255, 255, 255, .03),
+  inset 2px 2px 3px rgba(255, 255, 255, .25), inset -3px -3px 6px rgba(120, 20, 15, .45); transition: var(--n-t); }
+#fab:active { transform: scale(.95); }
+.menu-scrim, .sheet-scrim { background: rgba(6, 7, 9, .55); }
+.menu a { border-radius: 14px; }
+.menu a:active { background: #121418; box-shadow: var(--n-press); }
+
+/* iPhone glass keeps its blur but takes on the same light and depth */
+.glass #dock, .glass .menu, .glass .topbar .round { background: rgba(28, 31, 37, .6); box-shadow: var(--n-up); }
+.glass .dock-item.active { background: rgba(10, 11, 14, .5); box-shadow: var(--n-in-sm); }
+
+/* ---------- layout across sizes ---------- */
+.split { display: block; }
+@media (min-width: 700px) {
+  main { max-width: 680px; }
+  body { padding-left: 28px; padding-right: 28px; }
+  .split.reader .actions { grid-template-columns: 1fr 1fr; }
+}
+/* desktop: the dock becomes a rail on the left, lists become grids, reading views put the tools beside the text */
+@media (min-width: 1000px) {
+  body { padding-left: 132px; padding-right: 40px; }
+  main { max-width: 1060px; padding-bottom: 60px; }
+  #dock { left: 28px; top: 50%; bottom: auto; transform: translateY(-50%); width: 84px; height: auto; padding: 10px 0;
+    grid-template-columns: none; grid-template-rows: auto auto auto; gap: 10px; border-radius: 42px; }
+  #dock #fab { order: -1; margin: 6px 0 4px; }
+  .dock-item { margin: 0 10px; padding: 12px 0; }
+  #recpill { left: 28px; transform: none; }
+  #toast { left: calc(50% + 46px); }
+  .topbar { margin-bottom: 18px; }
+  .topbar-title { font-size: 22px; }
+  /* lectures read as one timeline, so the list stays a single, comfortable column */
+  .searchbar, .recent, .rec-card { max-width: 760px; margin-left: auto; margin-right: auto; }
+  .searchbar { max-width: 760px; }
+  #app > .card, main > div > .card.entry { margin-bottom: 18px; }
+  .split { display: grid; grid-template-columns: minmax(300px, 360px) minmax(0, 1fr); gap: 32px; align-items: start; }
+  .split > .col-side { position: sticky; top: 24px; }
+  .split .col-side > .day:first-child, .split .col-main > .day:first-child { margin-top: 14px; }
+  .split.reader .col-side > .tabs:first-child { margin-top: 14px; }
+  .split.reader .actions { grid-template-columns: 1fr 1fr; }
+  .split.reader .col-main .reading { margin-top: 14px; }
+  .rec-card { padding: 28px 28px 22px; }
+  .rec-card .live-body { max-height: 30vh; }
+  .sheet { top: 18vh; }
+}
+/* subjects list: a grid on desktop */
+@media (min-width: 1000px) {
+  main > div:has(> a.card[href^="#/subject/"]) { display: grid; grid-template-columns: 1fr 1fr; column-gap: 20px; }
+}
+@media (prefers-reduced-motion: reduce) { .card:hover { transform: none; } }
+/* the contour background fades a little toward the bottom so the dock and lists stay calm */
+#fx { -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 45%, rgba(0, 0, 0, .45) 100%); mask-image: linear-gradient(to bottom, #000 0, #000 45%, rgba(0, 0, 0, .45) 100%); }
+
+/* ===== tactile controls: raised knobs with a fine red ring, square keys, a grooved slider ===== */
+:root { --coral: #ff6a5a; }
+.knob { position: relative; display: grid; place-items: center; width: 52px; height: 52px; border-radius: 50%; border: 0; cursor: pointer; color: var(--ink);
+  background: var(--n-face); box-shadow: var(--n-up-sm); transition: var(--n-t); -webkit-tap-highlight-color: transparent; }
+.knob::after { content: ""; position: absolute; inset: 7px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(255, 106, 90, .35); pointer-events: none; }
+.knob .ic { width: 22px; height: 22px; }
+.knob:active { background: var(--n-flat); box-shadow: var(--n-press); }
+.knob.play { width: 76px; height: 76px; color: var(--coral); }
+.knob.play .ic { width: 28px; height: 28px; }
+.knob.play::after { inset: 9px; box-shadow: inset 0 0 0 1.5px rgba(255, 106, 90, .55); }
+.knob.play.on { background: linear-gradient(145deg, #ff7a6b, #e8523f); color: #fff; box-shadow: var(--n-up-sm), 0 0 22px rgba(255, 106, 90, .35); }
+.knob.play.on::after { box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, .45); }
+.key-btn { min-width: 58px; height: 44px; padding: 0 12px; border-radius: 14px; border: 0; cursor: pointer; font: 600 14px/1 var(--display); color: var(--coral);
+  background: var(--n-face); box-shadow: var(--n-up-sm), inset 0 0 0 1px rgba(255, 106, 90, .3); transition: var(--n-t); }
+.key-btn:active { background: var(--n-flat); box-shadow: var(--n-press); }
+
+.player { display: grid; gap: 14px; padding: 18px 16px 12px; margin: 10px 0 16px; border-radius: 26px; background: var(--n-face); box-shadow: var(--n-up); }
+.player audio { display: none; }
+.p-row { display: flex; align-items: center; justify-content: center; gap: 22px; }
+.p-track { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; }
+.p-t { font: 560 12px/1 var(--display); color: var(--muted); min-width: 38px; text-align: center; font-variant-numeric: tabular-nums; }
+.p-foot { display: flex; align-items: center; justify-content: space-between; }
+.player-note { margin: 6px 2px 14px; }
+.player input[type=range] { --p: 0%; -webkit-appearance: none; appearance: none; width: 100%; height: 12px; border-radius: 6px; margin: 0; cursor: pointer; padding: 0; min-height: 0;
+  background: linear-gradient(90deg, rgba(255, 106, 90, .85) 0 var(--p), #121418 var(--p) 100%); box-shadow: var(--n-in-sm); }
+.player input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 24px; height: 24px; border-radius: 50%; background: radial-gradient(circle, var(--coral) 0 5px, transparent 5.5px), var(--n-face);
+  background-color: #1e2229; box-shadow: var(--n-up-sm); border: 0; }
+.player input[type=range]::-moz-range-thumb { width: 24px; height: 24px; border-radius: 50%; border: 0; background: radial-gradient(circle, var(--coral) 0 5px, #1e2229 5.5px); box-shadow: var(--n-up-sm); }
+.player input[type=range]:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
+
+/* transcript: the time plays from there; the line being played is lit */
+.seek { border: 0; background: none; padding: 0; margin: 0; cursor: pointer; text-align: left; align-self: start; color: inherit; border-radius: 8px; }
+.seek time { display: inline-block; padding: 5px 7px; border-radius: 9px; transition: var(--n-t); }
+.seek:hover time { background: var(--n-face); box-shadow: var(--n-up-sm); color: var(--coral); }
+.seek:active time { box-shadow: var(--n-press); }
+.min.now time { color: var(--coral); background: #121418; box-shadow: var(--n-in-sm); }
+.min.now p { color: var(--ink); }
+.min { transition: background-color .3s; }
+
+/* the word under a mouse pointer */
+.reading .min p { cursor: pointer; }
+.word-hover { position: absolute; z-index: 2; pointer-events: none; border-radius: 6px; background: rgba(255, 106, 90, .12); box-shadow: inset 0 0 0 1px rgba(255, 106, 90, .55); }
+
+/* recording controls become tactile keys: icon over label, Stop a filled red key */
+.controls .btn { flex-direction: column; gap: 6px; min-height: 68px; border-radius: 18px; font-size: 13px; }
+.controls .btn .ic { width: 20px; height: 20px; }
+.controls .btn.soft { box-shadow: var(--n-up-sm), inset 0 0 0 1px rgba(255, 106, 90, .18); }
+.controls .btn.soft .ic { color: var(--coral); }
+.controls .btn.stop { background: linear-gradient(145deg, #ff7a6b, #e8523f); color: #fff; box-shadow: var(--n-up-sm), 0 0 18px rgba(255, 106, 90, .25); }
+.controls .btn.key { background: linear-gradient(145deg, #f4f6f9, #d9dde4); }
+
+/* menu: a dropdown attached to its button, not a sheet over the page */
+.menu-scrim { background: transparent; }
+.menu { position: fixed; min-width: 220px; padding: 8px; border-radius: 20px; transform-origin: 22px -10px; animation: menuIn .18s ease-out both; }
+.menu::before { content: ""; position: absolute; left: 16px; top: -6px; width: 12px; height: 12px; transform: rotate(45deg); border-radius: 3px 0 0 0;
+  background: #1d2027; box-shadow: -1px -1px 0 rgba(255, 255, 255, .06); }
+.menu a { display: flex; align-items: center; gap: 12px; padding: 12px 14px; }
+.menu a .ic { width: 18px; height: 18px; color: var(--coral); }
+.menu a:hover { background: #121418; box-shadow: var(--n-in-sm); }
+.menu a:focus-visible { outline-offset: -2px; }
+.round.pressed { background: var(--n-flat); box-shadow: var(--n-press); }
+@keyframes menuIn { from { opacity: 0; transform: scale(.92) translateY(-4px); } to { opacity: 1; transform: none; } }
+
+/* ===== click transitions: sink fast, spring back ===== */
+:root { --press-in: 70ms cubic-bezier(.3, 0, .6, 1); --press-out: 340ms cubic-bezier(.34, 1.56, .64, 1); }
+.btn, .round, .knob, .key-btn, .chip, .card, .dock-item, .add-btn, #fab, .tabs button, .menu a, .seek time, .result > a, .hit {
+  transition: box-shadow var(--press-out), transform var(--press-out), background-color .2s ease, color .2s ease; }
+.btn.is-pressed, .round.is-pressed, .chip.is-pressed, .add-btn.is-pressed, .key-btn.is-pressed, .menu a.is-pressed, .hit.is-pressed {
+  transition-duration: 70ms; transition-timing-function: cubic-bezier(.3, 0, .6, 1);
+  box-shadow: var(--n-press) !important; transform: scale(.97) !important; }
+.btn.key.is-pressed { box-shadow: inset 3px 3px 8px rgba(0, 0, 0, .3) !important; }
+.controls .btn.stop.is-pressed, .knob.play.on.is-pressed { box-shadow: inset 3px 3px 8px rgba(110, 20, 10, .55) !important; }
+.knob.is-pressed { transition-duration: 70ms; box-shadow: var(--n-press) !important; transform: scale(.94) !important; }
+.knob.is-pressed::after { transition: box-shadow 70ms; box-shadow: inset 0 0 0 1.5px rgba(255, 106, 90, .8); }
+.card.is-pressed { transition-duration: 70ms; box-shadow: var(--n-press) !important; transform: scale(.985) !important; background: var(--n-flat); }
+.dock-item.is-pressed { transition-duration: 70ms; box-shadow: var(--n-press); transform: scale(.94); }
+.tabs button.is-pressed { transition-duration: 70ms; transform: scale(.96); }
+#fab.is-pressed { transition-duration: 70ms; transform: scale(.9); box-shadow: 0 0 0 5px #15181c, 0 0 0 6px rgba(255, 255, 255, .06), inset 3px 3px 8px rgba(110, 20, 10, .6); }
+.seek.is-pressed time { transition-duration: 70ms; box-shadow: var(--n-press); transform: scale(.94); }
+/* a selected tab or dock place settles in with the same spring */
+.tabs button[aria-selected=true], .dock-item.active { animation: settle .38s cubic-bezier(.34, 1.56, .64, 1) both; }
+@keyframes settle { from { transform: scale(.94); } to { transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .tabs button[aria-selected=true], .dock-item.active { animation: none; }
+  .is-pressed { transform: none !important; }
+}
+
+/* ===== page transitions (View Transitions API) ===== */
+#dock { view-transition-name: dock; }
+#fx { view-transition-name: backdrop; }
+::view-transition-group(dock), ::view-transition-group(backdrop) { animation-duration: .3s; }
+::view-transition-old(root) { animation: vtOut .22s cubic-bezier(.4, 0, 1, 1) both; }
+::view-transition-new(root) { animation: vtIn .42s cubic-bezier(.2, .9, .25, 1.05) both; }
+[data-nav=forward]::view-transition-old(root) { animation-name: vtSinkLeft; }
+[data-nav=forward]::view-transition-new(root) { animation-name: vtRiseRight; }
+[data-nav=back]::view-transition-old(root) { animation-name: vtSinkRight; }
+[data-nav=back]::view-transition-new(root) { animation-name: vtRiseLeft; }
+@keyframes vtOut { to { opacity: 0; transform: scale(.97); filter: blur(2px); } }
+@keyframes vtIn { from { opacity: 0; transform: scale(1.03); } }
+@keyframes vtSinkLeft { to { opacity: 0; transform: translateX(-28px) scale(.96); filter: blur(2px); } }
+@keyframes vtRiseRight { from { opacity: 0; transform: translateX(40px) scale(.98); } }
+@keyframes vtSinkRight { to { opacity: 0; transform: translateX(28px) scale(.96); filter: blur(2px); } }
+@keyframes vtRiseLeft { from { opacity: 0; transform: translateX(-40px) scale(.98); } }
+@media (prefers-reduced-motion: reduce) { ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; } }

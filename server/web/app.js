@@ -44,6 +44,8 @@ const ICONS = {
   pause: [["rect", { x: 6.5, y: 5, width: 3.6, height: 14, rx: 1.2 }], ["rect", { x: 13.9, y: 5, width: 3.6, height: 14, rx: 1.2 }]],
   play: [["path", { d: "M8 5.6v12.8a.8.8 0 0 0 1.2.7l10-6.4a.8.8 0 0 0 0-1.4l-10-6.4A.8.8 0 0 0 8 5.6z" }]],
   stop: [["rect", { x: 6, y: 6, width: 12, height: 12, rx: 2.6 }]],
+  back15: [["path", { d: "M4.5 12a7.5 7.5 0 1 0 2.2-5.3" }], ["path", { d: "M4.2 3.8v3.6h3.6" }], ["path", { d: "M10 10v5M13 10h2.6l-.3 2.1c1.6-.4 2.4.4 2.4 1.4s-.9 1.6-1.9 1.6c-.6 0-1.1-.2-1.5-.6" }]],
+  fwd15: [["path", { d: "M19.5 12a7.5 7.5 0 1 1-2.2-5.3" }], ["path", { d: "M19.8 3.8v3.6h-3.6" }], ["path", { d: "M8 10v5M11 10h2.6l-.3 2.1c1.6-.4 2.4.4 2.4 1.4s-.9 1.6-1.9 1.6c-.6 0-1.1-.2-1.5-.6" }]],
   doc: [["path", { d: "M7 3.5h6.8L18.5 8v11a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5z" }], ["path", { d: "M13.5 3.7V8.2h4.6M8.8 12.5h6.4M8.8 16h4.4" }]],
   notes: [["path", { d: "M7 3.5h10A1.5 1.5 0 0 1 18.5 5v14a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5z" }], ["path", { d: "M8.8 8.5h6.4M8.8 12h6.4M8.8 15.5h3.8" }]],
 };
@@ -122,7 +124,25 @@ function statusText(j) {
   if (j.status === "uploading") return j.live ? "Recording" : `Sent ${Math.floor((100 * j.received) / j.size)}%`;
   return STATUS[j.status] || j.status;
 }
-function render(...nodes) { app.replaceChildren(...nodes.filter((n) => n != null && n !== false)); }
+let vtReady = null;  // resolves the page transition once the new screen has drawn
+function render(...nodes) {
+  app.replaceChildren(...nodes.filter((n) => n != null && n !== false));
+  if (vtReady) { const done = vtReady; vtReady = null; done(); }
+}
+// Tactile presses: a control sinks the moment it's touched and springs back when released. A quick tap on a phone
+// still shows the whole press (CSS :active alone is too brief there).
+const PRESSABLE = ".btn, .round, .knob, .key-btn, .chip, .card, .dock-item, .add-btn, #fab, .tabs button, .menu a, .seek, .result > a, .hit";
+document.addEventListener("pointerdown", (e) => {
+  const n = e.target.closest && e.target.closest(PRESSABLE);
+  if (!n || n.disabled) return;
+  n.classList.add("is-pressed");
+  const since = performance.now();
+  const up = () => {
+    setTimeout(() => n.classList.remove("is-pressed"), Math.max(0, 110 - (performance.now() - since)));
+    removeEventListener("pointerup", up); removeEventListener("pointercancel", up);
+  };
+  addEventListener("pointerup", up); addEventListener("pointercancel", up);
+}, { passive: true });
 function stopPoll() { clearTimeout(timer); timer = null; }
 function poll(fn, ms) {
   stopPoll();
@@ -493,15 +513,25 @@ function setDock(active) {  // "lectures" | "subjects" | null (hidden); it is al
 // iPhone only: translucent "glass" on the floating layers (dock, menu, toasts). `?glass` previews it elsewhere.
 const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 if (IOS || /[?&]glass\b/.test(location.search)) document.documentElement.classList.add("glass");
-function toggleMenu() {
-  const open = document.getElementById("menu");
-  if (open) { open.remove(); return; }
-  const m = el("div", { id: "menu", class: "menu-scrim", onclick: (e) => { if (e.target === m) m.remove(); } },
-    el("nav", { class: "menu", "aria-label": "Menu" },
-      el("a", { href: "#/add", onclick: () => m.remove() }, "Add a file"),
-      el("a", { href: "#/corrections", onclick: () => m.remove() }, "Corrections"),
-      el("a", { href: "#/check", onclick: () => m.remove() }, "Phone check")));
+function toggleMenu(ev) {  // a dropdown that grows out of the menu button
+  const btn = ev && ev.currentTarget, open = document.getElementById("menu");
+  const close = () => { document.getElementById("menu")?.remove(); btn?.setAttribute("aria-expanded", "false"); btn?.classList.remove("pressed"); document.removeEventListener("keydown", onKey); };
+  const onKey = (e) => { if (e.key === "Escape") { close(); btn?.focus(); } };
+  if (open) { close(); return; }
+  const item = (href, label, ic) => el("a", { href, role: "menuitem", onclick: close }, icon(ic), label);
+  const nav = el("nav", { class: "menu", role: "menu", "aria-label": "Menu" },
+    item("#/add", "Add a file", "plus"), item("#/corrections", "Corrections", "doc"), item("#/check", "Phone check", "search"));
+  const m = el("div", { id: "menu", class: "menu-scrim", onclick: (e) => { if (e.target === m) close(); } }, nav);
+  if (btn) {
+    const r = btn.getBoundingClientRect();
+    nav.style.left = `${r.left}px`;
+    nav.style.top = `${r.bottom + 10}px`;
+    btn.setAttribute("aria-expanded", "true");
+    btn.classList.add("pressed");
+  }
   document.body.append(m);
+  document.addEventListener("keydown", onKey);
+  nav.querySelector("a")?.focus({ preventScroll: true });
 }
 async function viewHome() {
   heroBox = el("section", { class: "hero live rec-card", "aria-live": "polite" });
@@ -653,7 +683,7 @@ async function runSearch() {
 // ---------- subjects ----------
 const jsonH = { "Content-Type": "application/json" };
 function menuBar(title) {  // top-level screens: menu, title, Mac status
-  const menuBtn = el("button", { class: "round", "aria-label": "Menu", onclick: toggleMenu }, icon("menu"));
+  const menuBtn = el("button", { class: "round", "aria-label": "Menu", "aria-haspopup": "menu", "aria-expanded": "false", onclick: toggleMenu }, icon("menu"));
   return el("header", { class: "topbar" }, menuBtn, el("h1", { class: "topbar-title" }, title), macStatusBtn());
 }
 async function viewSubjects() {
@@ -731,10 +761,12 @@ async function viewSubject(name) {
         } }, "Remove"))) : el("p", { class: "hint" }, "Add the lecture slides as a PDF and your Mac turns them into terms for better transcripts."),
       d.pending ? el("p", { class: "hint" }, "Your Mac is reading the slides\u2026") : null,
       el("label", { class: "btn soft wide", for: "slides-file" }, "Add slides (PDF)"), pick);
-    render(bar(name, null, "#/subjects"),
-      el("h2", { class: "day" }, `Terms${d.terms.length ? " \u00b7 " + d.terms.length : ""}`), terms,
-      el("h2", { class: "day" }, "Slides"), slides,
-      jobs.length ? el("h2", { class: "day" }, "Lectures") : null, ...jobs.map((j) => jobCard(j, true)));
+    render(bar(name, null, "#/subjects"), el("div", { class: "split" },
+      el("div", { class: "col-side" },
+        el("h2", { class: "day" }, `Terms${d.terms.length ? " \u00b7 " + d.terms.length : ""}`), terms,
+        el("h2", { class: "day" }, "Slides"), slides),
+      el("div", { class: "col-main" },
+        jobs.length ? el("h2", { class: "day" }, "Lectures") : null, ...jobs.map((j) => jobCard(j, true)))));
   }
   load();
 }
@@ -1001,6 +1033,7 @@ function drawWaiting(j) {
   const parts = [bar(titleOf(j), trashBtn(j)), facts(j)];
   if (j.status === "error") {
     parts.push(el("p", { class: "err" }, j.error || "The transcription failed."));
+    if (!j.audio_deleted) parts.push(player(j));
     if (!j.audio_deleted) parts.push(el("button", { class: "btn key wide", onclick: async () => {
       try { await api(`/jobs/${j.id}/retry`, { method: "POST" }); viewJob(j.id); } catch (e) { toast(e.message); }
     } }, "Try transcribing again"));
@@ -1029,13 +1062,70 @@ function timeline(j) {  // the whole lecture as a bar: marks as flags, tap anywh
     bar.append(m);
   }
   const box = tint(el("div", { class: "timeline", role: "slider", "aria-label": "Jump in the transcript", "aria-valuemin": "0", "aria-valuemax": String(Math.round(total)), tabindex: "0",
-    onclick: (ev) => { const r = bar.getBoundingClientRect(); scrollToT(Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * total); } },
+    onclick: (ev) => { const r = bar.getBoundingClientRect(); seekTo(Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * total); } },
     el("span", { class: "tl-t" }, "0:00"), bar, el("span", { class: "tl-t" }, hms(total))), j.subject);
   return box;
 }
 function marksStrip(j) {
   if (!j.marks || !j.marks.length) return null;
-  return el("div", { class: "chips", "aria-label": "Marked moments", style: null }, j.marks.map((t) => el("button", { class: "chip mark", onclick: () => scrollToT(t) }, icon("flag", "sm"), hms(t))));
+  return el("div", { class: "chips", "aria-label": "Marked moments", style: null }, j.marks.map((t) => el("button", { class: "chip mark", onclick: () => seekTo(t) }, icon("flag", "sm"), hms(t))));
+}
+// ---------- playback ----------
+let PLAYER = null;  // { audio, jobId, ui }
+function seekTo(t, play = false) {
+  scrollToT(t);
+  if (!PLAYER || !PLAYER.audio.isConnected) return;
+  PLAYER.audio.currentTime = Math.max(0, t);
+  if (play) PLAYER.audio.play().catch(() => {});
+}
+function player(j) {
+  if (j.audio_deleted) return el("p", { class: "hint player-note" }, "The recording of this lecture wasn't kept. New recordings and files are kept so you can play them back.");
+  const audio = el("audio", { preload: "metadata", src: `/lectern/media/${j.id}` });
+  const total = () => (Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : j.duration_s || 0);
+  const playBtn = el("button", { class: "knob play", type: "button", "aria-label": "Play" }, icon("play", "fill"));
+  const range = el("input", { type: "range", min: "0", max: "1000", value: "0", step: "1", "aria-label": "Position in the recording" });
+  const cur = el("span", { class: "p-t" }, "0:00"), end = el("span", { class: "p-t" }, hms(j.duration_s || 0));
+  const SPEEDS = [1, 1.25, 1.5, 2, 0.75];
+  let si = 0, dragging = false;
+  const speed = el("button", { class: "key-btn", type: "button", "aria-label": "Playback speed" }, "1\u00d7");
+  speed.onclick = () => { si = (si + 1) % SPEEDS.length; audio.playbackRate = SPEEDS[si]; speed.textContent = `${SPEEDS[si]}\u00d7`; };
+  const skip = (d) => { audio.currentTime = Math.max(0, Math.min(total() || 1e9, audio.currentTime + d)); };
+  playBtn.onclick = () => (audio.paused ? audio.play().catch((e) => toast(e.message || "Can't play this recording.")) : audio.pause());
+  const sync = () => {
+    const on = !audio.paused;
+    playBtn.replaceChildren(icon(on ? "pause" : "play", "fill"));
+    playBtn.setAttribute("aria-label", on ? "Pause" : "Play");
+    playBtn.classList.toggle("on", on);
+  };
+  audio.addEventListener("play", sync);
+  audio.addEventListener("pause", sync);
+  audio.addEventListener("loadedmetadata", () => { end.textContent = hms(total()); });
+  let lastRow = null;
+  audio.addEventListener("timeupdate", () => {
+    const t = audio.currentTime, T = total();
+    cur.textContent = hms(t);
+    if (!dragging && T) range.value = String(Math.round((1000 * t) / T));
+    range.style.setProperty("--p", `${T ? (100 * t) / T : 0}%`);
+    const rows = [...document.querySelectorAll(".min[data-t]")].filter((r) => +r.dataset.t <= t);
+    const row = rows[rows.length - 1] || null;
+    if (row !== lastRow) { lastRow?.classList.remove("now"); row?.classList.add("now"); lastRow = row; }
+  });
+  audio.addEventListener("error", () => { box.replaceChildren(el("p", { class: "hint player-note" }, "This recording can't be played here.")); });
+  range.addEventListener("input", () => { dragging = true; const t = (+range.value / 1000) * total(); cur.textContent = hms(t); range.style.setProperty("--p", `${range.value / 10}%`); });
+  range.addEventListener("change", () => { dragging = false; audio.currentTime = (+range.value / 1000) * total(); });
+  const del = el("button", { class: "btn quiet sm", type: "button", onclick: async () => {
+    if (!confirm("Delete the recording of this lecture? The transcript and notes stay. This can't be undone.")) return;
+    try { audio.pause(); await api(`/jobs/${j.id}/audio`, { method: "DELETE" }); j.audio_deleted = true; box.replaceWith(player(j)); toast("Recording deleted."); } catch (e) { toast(e.message); }
+  } }, "Delete recording");
+  const box = el("section", { class: "player", "aria-label": "Playback" }, audio,
+    el("div", { class: "p-row" },
+      el("button", { class: "knob sm", type: "button", "aria-label": "Back 15 seconds", onclick: () => skip(-15) }, icon("back15")),
+      playBtn,
+      el("button", { class: "knob sm", type: "button", "aria-label": "Forward 15 seconds", onclick: () => skip(15) }, icon("fwd15"))),
+    el("div", { class: "p-track" }, cur, range, end),
+    el("div", { class: "p-foot" }, speed, del));
+  PLAYER = { audio, jobId: j.id };
+  return box;
 }
 function scrollToT(t) {
   const rows = [...document.querySelectorAll(".min[data-t]")].filter((r) => +r.dataset.t <= t);
@@ -1053,21 +1143,27 @@ function drawDone(j, md, notes, tab) {
   if (FIND && FIND.tab === "notes" && notes) tab = "notes";
   if (tab === "notes" && !notes) return editNotes(j, md, "");
   const name = `${(j.subject || "lecture").replace(/[^\w.-]+/g, "-")}-${j.date}`;
-  const body = tab === "transcript"
+  const tools = tab === "transcript"
     ? [el("div", { class: "actions" },
         el("button", { class: "btn key wide", onclick: () => copy(NOTES_PROMPT + md, "Copied with the instructions. Paste it into your notes assistant.") }, "Copy for notes assistant"),
         el("button", { class: "btn soft", onclick: () => copy(md, "Transcript copied.") }, "Transcript only"),
         el("button", { class: "btn soft", onclick: () => share(md, name + "-transcript.md") }, "Share")),
-      timeline(j), marksStrip(j), el("p", { class: "hint tap-hint" }, "Tap a word to fix it."), transcript(md, j.marks || [])]
+      timeline(j), marksStrip(j), el("p", { class: "hint tap-hint" }, matchMedia("(hover: hover)").matches ? "Click a word to fix it. Click a time to play from there." : "Tap a word to fix it. Tap a time to play from there.")]
     : [el("div", { class: "actions" },
         el("button", { class: "btn soft", onclick: () => copy(notes, "Notes copied.") }, "Copy"),
-        el("button", { class: "btn soft", onclick: () => editNotes(j, md, notes) }, "Edit")),
-      el("article", { class: "reading notes" }, renderNotes(notes))];
+        el("button", { class: "btn soft", onclick: () => editNotes(j, md, notes) }, "Edit"))];
+  const text = tab === "transcript" ? transcript(md, j.marks || []) : el("article", { class: "reading notes" }, renderNotes(notes));
+  const keep = PLAYER && PLAYER.jobId === j.id && PLAYER.audio.isConnected ? PLAYER.audio.closest(".player") : null;  // switching tabs keeps playing
   render(bar(titleOf(j), trashBtn(j)), facts(j),
     j.polish === "working" ? el("p", { class: "hint" }, "Polishing grammar and spelling. The text updates when it's done.") : null,
-    tabsFor(j, md, notes, tab), ...body);
+    el("div", { class: "split reader" }, el("div", { class: "col-side" }, keep || player(j), tabsFor(j, md, notes, tab), ...tools), el("div", { class: "col-main" }, text)));
   applyFind();
-  document.querySelector(".reading:not(.notes)")?.addEventListener("click", (ev) => onWordTap(ev, j, md, notes));
+  const rd = document.querySelector(".reading:not(.notes)");
+  rd?.addEventListener("click", (ev) => { if (!ev.target.closest(".seek")) { hoverMark.remove(); onWordTap(ev, j, md, notes); } });
+  if (rd && matchMedia("(hover: hover)").matches) {
+    rd.addEventListener("pointermove", wordHover);
+    rd.addEventListener("pointerleave", () => hoverMark.remove());
+  }
 }
 
 // iOS leaves fixed elements (the dock) shifted up after the keyboard closes on a short page; hide the dock while
@@ -1117,6 +1213,26 @@ function wordAt(ev) {
   if (a === b) return null;
   const pre = document.createRange(); pre.setStart(para, 0); pre.setEnd(node, a);
   return { para, word: t.slice(a, b), offset: pre.toString().length, t0: +para.parentElement.dataset.t };
+}
+// With a mouse or trackpad, the word under the pointer is outlined, so it's clear what a click will fix.
+const hoverMark = el("span", { class: "word-hover", "aria-hidden": "true" });
+function wordHover(ev) {
+  if (ev.pointerType && ev.pointerType !== "mouse") return;
+  const hit = wordAt(ev);
+  if (!hit) { hoverMark.remove(); return; }
+  const walker = document.createTreeWalker(hit.para, NodeFilter.SHOW_TEXT);
+  let pos = 0, node;
+  while ((node = walker.nextNode())) {
+    const len = node.nodeValue.length;
+    if (pos + len >= hit.offset + hit.word.length) break;
+    pos += len;
+  }
+  if (!node) { hoverMark.remove(); return; }
+  const r = document.createRange();
+  r.setStart(node, hit.offset - pos); r.setEnd(node, hit.offset - pos + hit.word.length);
+  const b = r.getBoundingClientRect();
+  Object.assign(hoverMark.style, { left: `${b.left + scrollX - 3}px`, top: `${b.top + scrollY - 1}px`, width: `${b.width + 6}px`, height: `${b.height + 2}px` });
+  if (!hoverMark.isConnected) document.body.append(hoverMark);
 }
 function mdBlocks(md) {  // where each timestamp block's text starts in the markdown
   const out = new Map(), re = /\[(\d\d):(\d\d):(\d\d)\]\n([^[]*)/g;
@@ -1209,7 +1325,9 @@ function transcript(md, marks = []) {
     any = true;
     const t0 = +m[1].slice(0, 2) * 3600 + +m[1].slice(3, 5) * 60 + +m[1].slice(6, 8);
     const marked = marks.some((x) => x >= t0 && x < t0 + 30);
-    const row = el("div", { class: "min" + (marked ? " marked" : ""), "data-t": String(t0) }, el("time", {}, m[1].replace(/^00:/, "")), el("p", {}, text));
+    const label = m[1].replace(/^00:/, "");
+    const row = el("div", { class: "min" + (marked ? " marked" : ""), "data-t": String(t0) },
+      el("button", { class: "seek", type: "button", "aria-label": `Play from ${label}`, onclick: () => seekTo(t0, true) }, el("time", {}, label)), el("p", {}, text));
     box.append(row);
   }
   if (!any) box.append(el("p", {}, body.trim()));
@@ -1253,6 +1371,7 @@ async function remove(j) {
 function route() {
   const h = location.hash || "#/";
   stopPoll();
+  if (PLAYER && !h.startsWith(`#/j/${PLAYER.jobId}`)) PLAYER.audio.pause();  // leaving the lecture stops its playback
   FX.reading(false);
   window.scrollTo(0, 0);
   document.getElementById("menu")?.remove();
@@ -1269,7 +1388,24 @@ function route() {
   if (m) return viewJob(m[1]);
   return viewHome();
 }
-addEventListener("hashchange", route);
+// Page transitions: going deeper, the old page sinks back and the new one rises in from the right; going back
+// mirrors it; switching between top-level screens cross-fades with a soft press. Browsers without View
+// Transitions, and reduced motion, just switch.
+const depthOf = (h) => /^#\/(j|name)\//.test(h) ? 2 : /^#\/(subject\/|add|check|corrections)/.test(h) ? 1 : 0;
+let lastHash = location.hash || "#/";
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+function navigate() {
+  const h = location.hash || "#/", from = depthOf(lastHash), to = depthOf(h);
+  lastHash = h;
+  if (!document.startViewTransition || calm.matches || document.hidden) return route();
+  document.documentElement.dataset.nav = to > from ? "forward" : to < from ? "back" : "side";
+  document.startViewTransition(() => new Promise((resolve) => {
+    vtReady = resolve;
+    route();
+    setTimeout(() => { if (vtReady === resolve) { vtReady = null; resolve(); } }, 450);  // never hold the page for a slow request
+  }));
+}
+addEventListener("hashchange", navigate);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   if (R.state !== "idle") { wake(true); return; }
