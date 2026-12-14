@@ -64,10 +64,12 @@ def live_pass(api, job: dict, cfg: dict, terms: list[str] | None) -> None:
         api.download(f"/worker/jobs/{i}/audio", st["file"], start=have)
     start = st["end"]
 
+    off = float(job.get("part_start_s") or 0)  # a resumed recording: this part starts this far into the lecture
+
     def post(segments, draft="", upto=None):
-        body = {"segments": segments, "draft": draft, "received": received}
+        body = {"segments": [dict(sg, start=round(float(sg.get("start", 0)) + off, 2)) for sg in segments], "draft": draft, "received": received}
         if upto is not None:
-            body["upto"] = upto
+            body["upto"] = upto + off
         return api.json("POST", f"/worker/jobs/{i}/live", body)
 
     with tempfile.TemporaryDirectory(prefix="lectern-live-") as tmp:

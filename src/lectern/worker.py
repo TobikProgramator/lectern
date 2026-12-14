@@ -173,10 +173,22 @@ def process(api: Api, job: dict, cfg: dict) -> None:
     with tempfile.TemporaryDirectory(prefix="lectern-") as tmp:
         ext = str(job.get("ext") or "bin")
         src = Path(tmp) / f"source.{ext if EXT_RE.match(ext) else 'bin'}"
-        phase("downloading")
+        parts = job.get("parts") or []  # a resumed recording: earlier parts first, then the last one
+        phase("downloading", f"{len(parts) + 1} parts" if parts else "")
+        srcs = []
+        for k, p in enumerate(parts):
+            pe = str(p.get("ext") or "bin")
+            f = Path(tmp) / f"part{k}.{pe if EXT_RE.match(pe) else 'bin'}"
+            api.download(f"/worker/jobs/{i}/audio?part={k}", f)
+            srcs.append(f)
         api.download(f"/worker/jobs/{i}/audio", src)
+        srcs.append(src)
         phase("preparing", f"profile {cfg['profile']}")
-        wav = audio.prepare(src, Path(tmp) / "audio.wav", cfg["profile"], timeout=3600)
+        if parts:
+            wav = audio.concat_wavs([audio.prepare(f, Path(tmp) / f"p{k}.wav", cfg["profile"], timeout=3600) for k, f in enumerate(srcs)],
+                                    Path(tmp) / "audio.wav")
+        else:
+            wav = audio.prepare(src, Path(tmp) / "audio.wav", cfg["profile"], timeout=3600)
         duration = wav.stat().st_size / (audio.SR * 2)
         terms = _terms_for(job)
         estimate = max(1, round(duration * 0.12 / 60))
@@ -187,6 +199,14 @@ def process(api: Api, job: dict, cfg: dict) -> None:
         r = transcribe(wav, cfg.get("final_model") or cfg["model"], build_prompt(language, glossary.prompt_from(job.get("subject") or "", terms) if terms else None), language=language)
         for sg in r["segments"]:
             sg["text"] = correct.apply_rules(sg["text"])
+        plain = send_peaks(api, i, srcs, Path(tmp))
+        if parts and plain:  # one file for playback in the app instead of separate parts
+            try:
+                data = audio.encode_m4a(plain, Path(tmp) / "merged.m4a").read_bytes()
+                with api.req("POST", f"/worker/jobs/{i}/merged", data, ctype="audio/mp4", timeout=600):
+                    pass
+            except Exception as e:  # noqa: BLE001
+                _log(f"Job {i}: merged audio skipped ({type(e).__name__}: {e})")
         phase("uploading")
         meta = {"subject": job.get("subject"), "title": job.get("title"), "date": job.get("date"),
                 "source": job.get("source"), "file": job.get("filename"), "model": r["model"],
@@ -200,6 +220,28 @@ def process(api: Api, job: dict, cfg: dict) -> None:
             threading.Thread(target=polish_final, args=(api, i, r["segments"], meta), daemon=True, name="polish-final").start()
     live.cleanup(i)
     _log(f"Job {i} done: {r['duration_s'] / 60:.1f} min in {r['took_s']:.0f} s")
+
+
+def send_peaks(api: Api, job_id: str, srcs: list[Path], tmp: Path, bins: int = 600) -> Path | None:
+    """A loudness outline of the whole recording (unfiltered audio, RMS per bin, 0-255) for the app's player.
+    Returns the unfiltered WAV of all parts (used for the merged playback file). Optional: a failure here never
+    fails the transcript."""
+    plain = None
+    try:
+        import numpy as np
+        wavs = [audio.prepare(f, tmp / f"plain{k}.wav", "none", timeout=900) for k, f in enumerate(srcs)]
+        plain = wavs[0] if len(wavs) == 1 else audio.concat_wavs(wavs, tmp / "plain.wav")
+        x = audio.load_wav(plain)
+        if len(x) < bins * 10:
+            return plain
+        n = len(x) // bins
+        rms = np.sqrt(np.mean(np.square(x[: n * bins].reshape(bins, n)), axis=1))
+        ref = float(np.percentile(rms, 98)) or 1.0
+        peaks = [int(v) for v in np.clip(np.sqrt(rms / ref) * 255, 0, 255).round()]  # sqrt: quiet speech stays visible
+        api.json("POST", f"/worker/jobs/{job_id}/peaks", {"peaks": peaks}, timeout=30)
+    except Exception as e:  # noqa: BLE001
+        _log(f"Job {job_id}: waveform skipped ({type(e).__name__}: {e})")
+    return plain
 
 
 def polish_final(api: Api, job_id: str, segments: list[dict], meta: dict) -> None:

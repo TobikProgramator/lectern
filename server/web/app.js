@@ -40,6 +40,10 @@ const ICONS = {
   next: [["path", { d: "M9.5 5.5L16 12l-6.5 6.5" }]],
   trash: [["path", { d: "M4.5 7h15M9.5 7V4.8h5V7M6.5 7l1 12.2a1.6 1.6 0 0 0 1.6 1.3h5.8a1.6 1.6 0 0 0 1.6-1.3l1-12.2M10 11v6M14 11v6" }]],
   plus: [["path", { d: "M12 5v14M5 12h14" }]],
+  more: [["circle", { cx: 5.5, cy: 12, r: 1.4 }], ["circle", { cx: 12, cy: 12, r: 1.4 }], ["circle", { cx: 18.5, cy: 12, r: 1.4 }]],
+  pencil: [["path", { d: "M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17v3zM14.5 7.5l3 3" }]],
+  undo: [["path", { d: "M9 7L4.5 11.5 9 16" }], ["path", { d: "M4.8 11.5H14a5.5 5.5 0 0 1 0 11h-2" }]],
+  wave: [["path", { d: "M3 12h2M7 8v8M11 5v14M15 9v6M19 11v2M21 12h0" }]],
   flag: [["path", { d: "M6 21V4M6 4.6c4-2 6 2 10 0v8.6c-4 2-6-2-10 0" }]],
   pause: [["rect", { x: 6.5, y: 5, width: 3.6, height: 14, rx: 1.2 }], ["rect", { x: 13.9, y: 5, width: 3.6, height: 14, rx: 1.2 }]],
   play: [["path", { d: "M8 5.6v12.8a.8.8 0 0 0 1.2.7l10-6.4a.8.8 0 0 0 0-1.4l-10-6.4A.8.8 0 0 0 8 5.6z" }]],
@@ -131,7 +135,7 @@ function render(...nodes) {
 }
 // Tactile presses: a control sinks the moment it's touched and springs back when released. A quick tap on a phone
 // still shows the whole press (CSS :active alone is too brief there).
-const PRESSABLE = ".btn, .round, .knob, .key-btn, .chip, .card, .dock-item, .add-btn, #fab, .tabs button, .menu a, .seek, .result > a, .hit";
+const PRESSABLE = ".fchip, .day-head, .btn, .round, .knob, .key-btn, .chip, .subj-chip, .subj-key, .card, .dock-item, .add-btn, #fab, .tabs button, .menu a, .seek, .result > a, .hit";
 document.addEventListener("pointerdown", (e) => {
   const n = e.target.closest && e.target.closest(PRESSABLE);
   if (!n || n.disabled) return;
@@ -159,7 +163,58 @@ function bar(title, right, backHref = "#/") {
     el("h1", { class: "topbar-title" }, title),
     right || el("span", { class: "round-spacer", "aria-hidden": "true" }));
 }
-const trashBtn = (j) => el("button", { class: "round danger-round", "aria-label": "Delete lecture", onclick: () => remove(j) }, icon("trash"));
+// Everything you can change or delete about a lecture, in one place.
+function continueRec(j) {
+  if (R.state !== "idle") { toast("A recording is already running."); return; }
+  const len = +(localStorage.getItem(`lecternLen:${j.id}`) || 0) || j.duration_s || 0;
+  recStart({ id: j.id, offset: len });
+}
+const canContinue = (j) => !j.audio_deleted && j.status !== "uploading";
+function lectureMenu(j, md, notes) {
+  return moreBtn("Lecture options", () => [
+    canContinue(j) ? { label: "Continue recording", icon: "plus", run: () => continueRec(j) } : null,
+    { label: "Edit name and date", icon: "pencil", run: () => editDetails(j) },
+    md != null && j.status === "done" ? { label: "Edit transcript text", icon: "doc", run: () => editTranscript(j, md, notes) } : null,
+    j.edited ? { label: "Restore original transcript", icon: "undo", run: async () => {
+      if (!confirm("Go back to the transcript as it first came from your Mac? Your edits and word fixes in this lecture are undone.")) return;
+      try { await api(`/jobs/${j.id}/transcript/restore`, { method: "POST" }); toast("Original transcript restored."); route(); } catch (e) { toast(e.message); }
+    } } : null,
+    notes ? { label: "Delete notes", icon: "trash", danger: true, run: async () => {
+      if (!confirm("Delete the notes of this lecture? The transcript stays.")) return;
+      try { await api(`/jobs/${j.id}/notes`, { method: "PUT", headers: { "Content-Type": "text/markdown; charset=utf-8" }, body: "" }); toast("Notes deleted."); route(); } catch (e) { toast(e.message); }
+    } } : null,
+    !j.audio_deleted && ["done", "error"].includes(j.status) ? { label: "Delete recording (keep text)", icon: "wave", danger: true, run: async () => {
+      if (!confirm("Delete the recording of this lecture? The transcript and notes stay. This can't be undone.")) return;
+      try { PLAYER?.audio.pause(); await api(`/jobs/${j.id}/audio`, { method: "DELETE" }); toast("Recording deleted."); route(); } catch (e) { toast(e.message); }
+    } } : null,
+    { label: "Delete lecture", icon: "trash", danger: true, run: () => remove(j) },
+  ]);
+}
+const trashBtn = (j, md = null, notes = "") => lectureMenu(j, md, notes);
+function editDetails(j) {
+  formSheet("Lecture details", [
+    { name: "title", label: "Name", value: j.title || titleOf(j), maxlength: 80 },
+    { name: "date", label: "Date", value: j.date || "", type: "date" }], "Save", async (v) => {
+    const n = await api(`/jobs/${j.id}/meta`, { method: "POST", headers: jsonH, body: JSON.stringify({ title: v.title, date: v.date || j.date }) });
+    Object.assign(j, n); toast("Saved."); route();
+  });
+}
+function editTranscript(j, md, notes) {
+  const head = (md.match(/^---[\s\S]*?\n---\n/) || [""])[0];
+  const ta = el("textarea", { class: "transcript-edit", rows: 20, spellcheck: "true", "aria-label": "Transcript text" });
+  ta.value = md.slice(head.length);
+  const save = el("button", { class: "btn key", type: "button", onclick: async () => {
+    save.disabled = true;
+    try {
+      await api(`/jobs/${j.id}/transcript`, { method: "PUT", headers: { "Content-Type": "text/markdown; charset=utf-8" }, body: head + ta.value });
+      toast("Transcript saved."); route();
+    } catch (e) { toast(e.message); save.disabled = false; }
+  } }, "Save");
+  render(bar("Edit transcript", null, `#/j/${j.id}`),
+    el("p", { class: "hint" }, "Keep the [00:00:30] lines: they place the text in time. Restore the original any time from the \u22ef menu."),
+    ta, el("div", { class: "actions" }, el("button", { class: "btn soft", type: "button", onclick: () => route() }, "Cancel"), save));
+  ta.focus({ preventScroll: true });
+}
 
 // ---------- recordings on the phone (IndexedDB): nothing is lost, even if the app crashes ----------
 const DB = (() => {
@@ -207,6 +262,7 @@ function lvAdd(blob) { LV.mem = new Blob([LV.mem, blob]); lvPump(); }
 function lvPump() {
   if (LV.p) { LV.again = true; return LV.p; }
   LV.p = (async () => {
+    await null;  // run the body after LV.p is assigned: with nothing to send it would finish (and clear LV.p) first, leaving a stale promise
     try {
       do {
         LV.again = false;
@@ -346,6 +402,7 @@ function lvMark() {
   if (R.state === "idle") return;
   const t = Math.round(elapsed() / 100) / 10;
   LV.marks.push({ t, sent: false });
+  document.getElementById("dial-marks")?.append(dialNotch(t));
   toast(`Marked ${hms(t)}`, 1500);
   document.querySelector(".bubbles")?.append(el("div", { class: "mark-chip" }, `Marked ${hms(t)}`));
   lvFlushMarks();
@@ -367,6 +424,7 @@ async function lvFinish(rec) {
   await lvFlushMarks();
   try { await api(`/jobs/${LV.jobId}/finish`, { method: "POST" }); } catch { return false; }
   const id = LV.jobId;
+  try { localStorage.setItem(`lecternLen:${id}`, String(Math.round(R.acc / 1000))); } catch { /* full */ }
   await DB.del(rec.id).catch(() => {});
   lvReset();
   toast("Uploaded. Your Mac is finishing the full transcript.");
@@ -378,13 +436,14 @@ async function lvFinish(rec) {
 const R = { state: "idle", mr: null, stream: null, id: null, rec: null, acc: 0, since: 0, level: 0, ac: null, an: null, lock: null, chain: Promise.resolve(), raf: 0 };
 const elapsed = () => R.acc + (R.state === "rec" ? performance.now() - R.since : 0);
 
-async function recStart() {
-  if (R.state !== "idle") return;
-  if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) return toast("Recording isn't available here. Use Add a file.");
+// Opens the microphone and a new MediaRecorder for the current part. Returns false if the mic isn't available.
+async function micOpen() {
+  if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) { toast("Recording isn't available here. Use Add a file."); return false; }
   try {
     R.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true, channelCount: 1 } });
   } catch {
-    return toast("Recording needs the microphone. Allow it in your phone's settings.", 5000);
+    toast("Recording needs the microphone. Allow it in your phone's settings.", 5000);
+    return false;
   }
   const mime = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"].find((m) => MediaRecorder.isTypeSupported(m)) || "";
   R.mr = new MediaRecorder(R.stream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 64000 });
@@ -392,29 +451,84 @@ async function recStart() {
   R.rec = { id, mime: R.mr.mimeType || mime || "audio/mp4", started: Date.now(), dur: 0, done: false };
   await DB.put(R.rec);
   navigator.storage?.persist?.().catch(() => {});
-  lvReset(); lvPump();
   R.chain = Promise.resolve();
-  R.mr.ondataavailable = (e) => {
+  const mr = R.mr;
+  mr.ondataavailable = (e) => {
     if (!e.data?.size) return;
     lvAdd(e.data);
     R.chain = R.chain.then(() => DB.add(id, e.data)).then(() => { R.rec.dur = Math.round(elapsed() / 1000); return DB.put(R.rec); })
       .catch(() => toast("Can't save on the phone. Is the storage full?", 6000));
   };
-  R.mr.onerror = () => recStop("Recording stopped unexpectedly. What was recorded is saved.");
-  R.stream.getAudioTracks()[0].onended = () => { if (R.state !== "idle") recStop("The microphone was interrupted (a call, or leaving the app). What was recorded is saved."); };
-  R.mr.start(1000);
-  R.acc = 0; R.since = performance.now(); R.state = "rec";
-  lvLoop();
+  // Leaving the app, a call or a mic error doesn't end the lecture: it pauses, and Resume continues the same lecture.
+  mr.onerror = () => recBreak("Recording was interrupted. Tap Resume to continue the same lecture.");
+  R.stream.getAudioTracks()[0].onended = () => recBreak("The microphone was interrupted (a call, or leaving the app). Tap Resume to continue the same lecture.");
+  mr.onstop = () => { if (R.mr === mr && R.state === "rec") recBreak("Recording was interrupted. Tap Resume to continue the same lecture."); };
   try {
     R.ac = new (window.AudioContext || window.webkitAudioContext)();
     R.an = R.ac.createAnalyser(); R.an.fftSize = 1024;
     R.ac.createMediaStreamSource(R.stream).connect(R.an);
     R.ac.resume?.();
   } catch { R.an = null; }
+  return true;
+}
+function micClose() {
+  R.stream?.getTracks().forEach((t) => { t.onended = null; t.stop(); });
+  R.ac?.close().catch(() => {});
+  R.an = null;
+}
+const extOf = (mime) => /mp4|aac|m4a/.test(mime) ? "m4a" : /ogg/.test(mime) ? "ogg" : "webm";
+// target: { id, offset } to continue an existing lecture instead of starting a new one
+async function recStart(target = null) {
+  if (R.state !== "idle") return;
+  if (!(await micOpen())) return;
+  lvReset();
+  R.acc = 0;
+  if (target) {
+    try {
+      await api(`/jobs/${target.id}/resume`, { method: "POST", headers: jsonH, body: JSON.stringify({ ext: extOf(R.rec.mime), offset_s: target.offset || 0 }) });
+      LV.jobId = target.id; LV.off = 0; R.rec.jobId = target.id; R.acc = (target.offset || 0) * 1000;
+      await DB.put(R.rec);
+    } catch (e) { toast(`Can't continue that lecture (${e.message}). Recording a new one.`, 5000); }
+  }
+  lvPump();
+  R.mr.start(1000);
+  R.since = performance.now(); R.state = "rec"; R.broken = false;
+  lvLoop();
   await wake(true);
   FX.recording(true);
   tick();
   if (location.hash.length > 2) location.hash = "#/"; else drawHero();
+}
+// The recorder stopped on its own (call, app in the background, mic lost): keep the lecture open, paused.
+async function recBreak(msg) {
+  if (R.state !== "rec" && !(R.state === "pause" && !R.broken)) return;
+  if (R.state === "rec") R.acc += performance.now() - R.since;
+  R.state = "pause"; R.broken = true;
+  const mr = R.mr;
+  await new Promise((res) => { if (mr.state === "inactive") return res(); mr.addEventListener("stop", res, { once: true }); try { mr.stop(); } catch { res(); } });
+  await sleep(50); await R.chain;
+  micClose();
+  R.rec.dur = Math.round(R.acc / 1000); await DB.put(R.rec);
+  lvPump();
+  if (msg) toast(msg, 6000);
+  drawHero();
+}
+// After a break: wait for the earlier part to finish uploading, then record a new part of the same lecture.
+async function recContinue() {
+  const old = R.rec, total = (await DB.blobs(old.id)).reduce((a, b) => a + b.size, 0);
+  for (let i = 0; i < 6 && !(LV.jobId && LV.off >= total); i++) { await lvPump(); if (!(LV.jobId && LV.off >= total)) await sleep(800 * (i + 1)); }
+  if (!LV.jobId || LV.off < total) { toast("The first part is still uploading. Check your connection and tap Resume again.", 5000); return; }
+  const jobId = LV.jobId, marks = LV.marks.filter((m) => !m.sent);
+  if (!(await micOpen())) return;
+  try {
+    await api(`/jobs/${jobId}/resume`, { method: "POST", headers: jsonH, body: JSON.stringify({ ext: extOf(R.rec.mime), offset_s: R.acc / 1000 }) });
+  } catch (e) { micClose(); await DB.del(R.rec.id).catch(() => {}); R.rec = old; R.id = old.id; toast(`Can't continue yet: ${e.message}`, 5000); return; }
+  await DB.del(old.id).catch(() => {});
+  Object.assign(LV, { off: 0, mem: new Blob([]), memStart: 0, marks });
+  R.rec.jobId = jobId; await DB.put(R.rec);
+  R.mr.start(1000);
+  R.since = performance.now(); R.state = "rec"; R.broken = false;
+  drawHero();
 }
 function recPause() {
   if (R.state !== "rec") return;
@@ -422,6 +536,7 @@ function recPause() {
 }
 function recResume() {
   if (R.state !== "pause") return;
+  if (R.broken) return recContinue();
   R.mr.resume(); R.since = performance.now(); R.state = "rec"; drawHero();
 }
 async function recStop(msg) {
@@ -435,8 +550,8 @@ async function recStop(msg) {
     try { mr.stop(); } catch { res(); }
   });
   await sleep(50); await R.chain;
-  R.stream.getTracks().forEach((t) => t.stop());
-  R.ac?.close().catch(() => {});
+  micClose();
+  R.broken = false;
   cancelAnimationFrame(R.raf);
   await wake(false);
   FX.recording(false); FX.level(0); FX.focus(null);
@@ -468,7 +583,7 @@ function tick() {
     FX.level(R.level);
     const t = clock(elapsed());
     const tm = document.getElementById("timer"); if (tm && tm.textContent !== t) tm.textContent = t;
-    const lv = document.getElementById("lvl"); if (lv) lv.style.transform = `scaleX(${Math.max(0.02, R.level).toFixed(3)})`;
+    dialUpdate(elapsed() / 1000, R.level);
     if (location.hash.length > 2) { pill.hidden = false; pill.lastChild.textContent = t; } else pill.hidden = true;
     R.raf = requestAnimationFrame(loop);
   };
@@ -504,7 +619,25 @@ function updateMac(data) {  // data from /jobs, or null when the server can't be
   return data;
 }
 const dock = document.getElementById("dock"), fab = document.getElementById("fab");
-fab.addEventListener("click", recStart);
+// Tap: record into the last subject. Hold (or right-click): choose the subject first, then recording starts.
+let fabHeld = false, fabTimer = null;
+function recordInto() {
+  const cur = localStorage.getItem("lecternLastSubject") || "";
+  pickSubject(cur, (name) => {
+    if (name) localStorage.setItem("lecternLastSubject", name); else localStorage.removeItem("lecternLastSubject");
+    recStart();
+  }, { always: true, title: "Record into", hint: "Recording starts as soon as you pick.", noneLabel: "Without a subject" });
+}
+fab.addEventListener("pointerdown", () => {
+  fabHeld = false;
+  clearTimeout(fabTimer);
+  fabTimer = setTimeout(() => { fabHeld = true; fab.classList.remove("is-pressed"); navigator.vibrate?.(12); recordInto(); }, 480);
+});
+for (const ev of ["pointerup", "pointerleave", "pointercancel"]) fab.addEventListener(ev, () => clearTimeout(fabTimer));
+fab.addEventListener("click", (e) => { if (fabHeld) { fabHeld = false; e.preventDefault(); return; } recStart(); });
+fab.addEventListener("contextmenu", (e) => { e.preventDefault(); clearTimeout(fabTimer); if (!fabHeld) recordInto(); fabHeld = false; });
+fab.setAttribute("title", "Record. Hold to choose the subject first.");
+fab.setAttribute("aria-label", "Start recording. Hold or right-click to choose the subject first.");
 function setDock(active) {  // "lectures" | "subjects" | null (hidden); it is also hidden while recording
   dock.hidden = !active || R.state !== "idle";
   document.getElementById("dock-lectures").classList.toggle("active", active === "lectures");
@@ -513,25 +646,63 @@ function setDock(active) {  // "lectures" | "subjects" | null (hidden); it is al
 // iPhone only: translucent "glass" on the floating layers (dock, menu, toasts). `?glass` previews it elsewhere.
 const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 if (IOS || /[?&]glass\b/.test(location.search)) document.documentElement.classList.add("glass");
-function toggleMenu(ev) {  // a dropdown that grows out of the menu button
-  const btn = ev && ev.currentTarget, open = document.getElementById("menu");
-  const close = () => { document.getElementById("menu")?.remove(); btn?.setAttribute("aria-expanded", "false"); btn?.classList.remove("pressed"); document.removeEventListener("keydown", onKey); };
+// A dropdown drawer anchored to a button. items: [{ label, icon, href?, run?, danger? }]
+function openDrawer(btn, items, label = "Menu", align = "left") {
+  const open = document.getElementById("menu");
+  const close = () => {
+    const m = document.getElementById("menu");
+    btn?.setAttribute("aria-expanded", "false"); btn?.classList.remove("pressed"); document.removeEventListener("keydown", onKey);
+    if (!m || calm.matches) { m?.remove(); return; }
+    m.id = ""; m.classList.add("closing");  // slides back into the button, then goes
+    setTimeout(() => m.remove(), 170);
+  };
   const onKey = (e) => { if (e.key === "Escape") { close(); btn?.focus(); } };
-  if (open) { close(); return; }
-  const item = (href, label, ic) => el("a", { href, role: "menuitem", onclick: close }, icon(ic), label);
-  const nav = el("nav", { class: "menu", role: "menu", "aria-label": "Menu" },
-    item("#/add", "Add a file", "plus"), item("#/corrections", "Corrections", "doc"), item("#/check", "Phone check", "search"));
+  if (open) { const same = open._btn === btn; close(); if (same) return; }
+  const nav = el("nav", { class: "menu" + (align === "right" ? " right" : ""), role: "menu", "aria-label": label },
+    items.filter(Boolean).map((it) => it.href
+      ? el("a", { href: it.href, role: "menuitem", class: it.danger ? "danger" : "", onclick: close }, icon(it.icon), it.label)
+      : el("button", { type: "button", role: "menuitem", class: it.danger ? "danger" : "", onclick: () => { close(); it.run(); } }, icon(it.icon), it.label)));
   const m = el("div", { id: "menu", class: "menu-scrim", onclick: (e) => { if (e.target === m) close(); } }, nav);
+  m._btn = btn;
   if (btn) {
     const r = btn.getBoundingClientRect();
-    nav.style.left = `${r.left}px`;
+    if (align === "right") Object.assign(nav.style, { left: "auto", right: `${document.documentElement.clientWidth - r.right}px` });
+    else Object.assign(nav.style, { right: "auto", left: `${r.left}px` });
     nav.style.top = `${r.bottom + 10}px`;
     btn.setAttribute("aria-expanded", "true");
     btn.classList.add("pressed");
   }
   document.body.append(m);
   document.addEventListener("keydown", onKey);
-  nav.querySelector("a")?.focus({ preventScroll: true });
+  nav.querySelector("a, button")?.focus({ preventScroll: true });
+}
+function toggleMenu(ev) {
+  openDrawer(ev && ev.currentTarget, [
+    { href: "#/add", label: "Add a file", icon: "plus" },
+    { href: "#/corrections", label: "Corrections", icon: "doc" },
+    { href: "#/check", label: "Phone check", icon: "search" }]);
+}
+const moreBtn = (label, items) => el("button", { class: "round", "aria-label": label, "aria-haspopup": "menu", "aria-expanded": "false",
+  onclick: (ev) => openDrawer(ev.currentTarget, items(), label, "right") }, icon("more"));
+// A small form in a sheet. fields: [{ name, label, value, type?, maxlength? }]. onSave(values) may throw to keep it open.
+function formSheet(title, fields, saveLabel, onSave) {
+  const inputs = fields.map((f) => el("input", { type: f.type || "text", name: f.name, value: f.value ?? "", maxlength: String(f.maxlength || 80), "aria-label": f.label }));
+  const close = () => scrim.remove();
+  const save = el("button", { class: "btn key", type: "submit" }, saveLabel);
+  const sheet = el("form", { class: "sheet", role: "dialog", "aria-label": title, onsubmit: async (e) => {
+    e.preventDefault();
+    save.disabled = true;
+    try { await onSave(Object.fromEntries(inputs.map((i) => [i.name, i.value.trim()]))); close(); }
+    catch (err) { toast(err.message); save.disabled = false; }
+  } },
+    el("p", { class: "sheet-t" }, title),
+    ...fields.map((f, k) => el("label", {}, el("span", { class: "lab" }, f.label), inputs[k])),
+    el("div", { class: "actions" }, el("button", { class: "btn soft", type: "button", onclick: close }, "Cancel"), save));
+  const scrim = el("div", { class: "sheet-scrim", onclick: (e) => { if (e.target === scrim) close(); } }, sheet);
+  scrim.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  document.body.append(scrim);
+  inputs[0]?.focus({ preventScroll: true });
+  inputs[0]?.select?.();
 }
 async function viewHome() {
   heroBox = el("section", { class: "hero live rec-card", "aria-live": "polite" });
@@ -559,8 +730,15 @@ function drawHero() {
   const anchor = el("span", { class: "orb anchor", "aria-hidden": "true" });
   heroBox.replaceChildren(
     el("p", { class: "state" }, el("span", { class: "beacon" }), rec ? "Recording" : "Paused"),
-    el("p", { class: "timer", id: "timer", role: "timer" }, clock(elapsed())),
-    el("div", { class: "meter", "aria-hidden": "true" }, el("span", { id: "lvl" })),
+    (() => {
+      const cur = localStorage.getItem("lecternLastSubject") || "";
+      return tint(el("button", { class: "subj-chip" + (cur ? "" : " empty"), type: "button", onclick: () => pickSubject(cur, async (name) => {
+        localStorage.setItem("lecternLastSubject", name);
+        if (LV.jobId) { try { await api(`/jobs/${LV.jobId}/meta`, { method: "POST", headers: jsonH, body: JSON.stringify({ subject: name }) }); } catch (e) { toast(e.message); } }
+        toast(name ? `Recording into ${name}` : "No subject"); drawHero();
+      }) }, cur ? el("span", { class: "dot" }) : icon("plus", "sm"), cur || "Add to a subject"), cur);
+    })(),
+    dial(rec),
     liveBox(),
     el("div", { class: "controls" },
       rec ? el("button", { class: "btn soft", onclick: recPause }, icon("pause", "fill"), "Pause")
@@ -568,10 +746,45 @@ function drawHero() {
       el("button", { class: "btn soft", onclick: lvMark, "aria-label": "Mark this moment" }, icon("flag"), "Mark"),
       el("button", { class: "btn stop", onclick: () => confirm("Stop recording and prepare it for sending?") && recStop() },
         icon("stop", "fill"), "Stop")),
-    el("p", { class: "hint" }, "Keep the app open and the screen on. Saved on your phone and sent to your Mac as you speak."),
+    el("p", { class: "hint" }, R.broken ? "Interrupted. Nothing is lost: tap Resume to keep recording into this lecture, or Stop to finish it."
+      : "Keep the app open and the screen on. Saved on your phone and sent to your Mac as you speak."),
     anchor);
   lvRender();
   FX.focus(anchor);
+}
+// The recording clock as a dial: minute ticks round the edge, a red arc that sweeps once an hour, amber notches
+// for marks, and in the middle the record knob, pressed in while recording, with a ring that breathes with the voice.
+const SVG = (tag, attrs) => { const n = document.createElementNS(SVGNS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v)); return n; };
+const DIAL_R = 92, DIAL_C = 2 * Math.PI * DIAL_R;
+function dialAngle(sec) { return ((sec % 3600) / 3600) * 360; }
+function dialNotch(sec) {
+  const a = (dialAngle(sec) - 90) * Math.PI / 180;
+  return SVG("line", { class: "d-mark", x1: 110 + Math.cos(a) * 98, y1: 110 + Math.sin(a) * 98, x2: 110 + Math.cos(a) * 108, y2: 110 + Math.sin(a) * 108 });
+}
+function dial(rec) {
+  const svg = SVG("svg", { viewBox: "0 0 220 220", class: "dial-svg", "aria-hidden": "true" });
+  const ticks = SVG("g", { class: "d-ticks" });
+  for (let i = 0; i < 60; i++) {
+    const a = (i * 6 - 90) * Math.PI / 180, long = i % 5 === 0;
+    ticks.append(SVG("line", { class: long ? "long" : "", x1: 110 + Math.cos(a) * (long ? 100 : 103), y1: 110 + Math.sin(a) * (long ? 100 : 103), x2: 110 + Math.cos(a) * 108, y2: 110 + Math.sin(a) * 108 }));
+  }
+  const groove = SVG("circle", { class: "d-groove", cx: 110, cy: 110, r: DIAL_R });
+  const arc = SVG("circle", { class: "d-arc", id: "dial-arc", cx: 110, cy: 110, r: DIAL_R, "stroke-dasharray": `0 ${DIAL_C}`, transform: "rotate(-90 110 110)" });
+  const hand = SVG("circle", { class: "d-hand", id: "dial-hand", cx: 110, cy: 110 - DIAL_R, r: 5.5 });
+  const marks = SVG("g", { id: "dial-marks" });
+  for (const m of LV.marks || []) marks.append(dialNotch(m.t));
+  svg.append(ticks, groove, arc, marks, hand);
+  return el("div", { class: "dial" + (rec ? " rec" : ""), id: "dial" }, svg,
+    el("div", { class: "dial-core" }, el("span", { class: "dial-glow", "aria-hidden": "true" }),
+      el("p", { class: "timer", id: "timer", role: "timer" }, clock(elapsed()))));
+}
+function dialUpdate(sec, level) {
+  const d = document.getElementById("dial");
+  if (!d) return;
+  d.style.setProperty("--lvl", level.toFixed(3));
+  const f = (sec % 3600) / 3600;
+  document.getElementById("dial-arc")?.setAttribute("stroke-dasharray", `${(f * DIAL_C).toFixed(1)} ${DIAL_C}`);
+  document.getElementById("dial-hand")?.setAttribute("transform", `rotate(${dialAngle(sec).toFixed(2)} 110 110)`);
 }
 function dayLabel(iso) {
   const [y, m, d] = (iso || "").split("-").map(Number);
@@ -580,6 +793,20 @@ function dayLabel(iso) {
   const short = dt.toLocaleDateString(undefined, { day: "numeric", month: "short" });
   const diff = Math.round((today - dt) / 864e5);
   return diff === 0 ? `Today, ${short}` : diff === 1 ? `Yesterday, ${short}` : dt.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
+}
+// How far a lecture is on its way to a finished transcript, 0..1 (shown as a small ring that fills).
+function progressOf(j) {
+  if (j.status === "uploading") return 0.05 + 0.2 * Math.min(1, (j.received || 0) / (j.size || 1));
+  if (j.status === "queued") return 0.3;
+  if (j.status === "transcribing") return { downloading: 0.4, preparing: 0.5, transcribing: 0.68, uploading: 0.88 }[j.phase] ?? 0.45;
+  if (j.status === "done" && j.polish === "working") return 0.95;
+  return null;
+}
+function statusChip(j, text) {
+  const f = progressOf(j);
+  const ring = f == null ? null : el("span", { class: "ring", "aria-hidden": "true" });
+  ring?.style.setProperty("--f", `${Math.round(f * 100)}%`);
+  return el("span", { class: "st " + j.status + (ring ? " has-ring" : ""), title: f == null ? null : `${Math.round(f * 100)} %` }, ring, text);
 }
 function jobCard(j, inSubject = false) {
   const busy = j.status === "uploading" || j.status === "transcribing" || j.status === "queued";
@@ -590,7 +817,87 @@ function jobCard(j, inSubject = false) {
       el("p", { class: "meta" },
         !inSubject && j.subject ? tint(el("span", { class: "subj-tag" }, j.subject), j.subject) : null,
         [inSubject ? shortDate(j.date) : null, titleOf(j).includes(timeOf(j)) ? null : timeOf(j), dur(j.duration_s)].filter(Boolean).map((x, i) => (i || (!inSubject && j.subject) ? "  \u00b7  " : "") + x).join("") || "\u00a0")),
-    j.status === "done" && !j.has_notes ? null : el("span", { class: "st " + j.status }, j.has_notes ? "Notes" : statusText(j)));
+    j.status === "done" && j.polish === "working" ? statusChip(j, "Polishing")
+      : j.status === "done" && !j.has_notes ? null : j.status === "done" ? el("span", { class: "st done" }, "Notes") : statusChip(j, statusText(j)));
+}
+// Days fold away: today and yesterday start open, older days start folded; your choice per day is remembered.
+const FOLD_KEY = "lecternFolded";
+function foldState() { try { return JSON.parse(localStorage.getItem(FOLD_KEY) || "{}"); } catch { return {}; } }
+function isFolded(day) {
+  const s = foldState();
+  if (day in s) return s[day];
+  const today = isoDay(Date.now()), yesterday = isoDay(Date.now() - 864e5);
+  return day !== today && day !== yesterday;
+}
+function dayGroup(day, jobs) {
+  // a filtered list is short: open by default, but a day you fold stays folded until the filter changes
+  const folded = SUBJ_FILTER ? !!FILTER_FOLD[day] : isFolded(day);
+  const total = jobs.reduce((a, j) => a + (j.duration_s || 0), 0);
+  const busy = jobs.some((j) => ["uploading", "queued", "transcribing"].includes(j.status));
+  const id = `day-${day || "none"}`;
+  const body = el("div", { class: "day-body", id }, el("div", { class: "day-inner" }, jobs.map((j) => jobCard(j))));
+  const head = el("button", { class: "day-head", type: "button", "aria-expanded": String(!folded), "aria-controls": id, onclick: () => {
+    const now = sec.classList.toggle("folded");
+    head.setAttribute("aria-expanded", String(!now));
+    if (SUBJ_FILTER) { FILTER_FOLD[day] = now; return; }
+    const s = foldState(); s[day] = now;
+    const keys = Object.keys(s).sort().slice(-120);  // keep the memory small
+    localStorage.setItem(FOLD_KEY, JSON.stringify(Object.fromEntries(keys.map((k) => [k, s[k]]))));
+  } },
+    el("span", { class: "day-t" }, dayLabel(day)),
+    el("span", { class: "day-sum" }, [`${jobs.length} ${jobs.length === 1 ? "lecture" : "lectures"}`, total ? dur(total) : null].filter(Boolean).join("  \u00b7  ")),
+    busy ? el("span", { class: "day-busy", "aria-label": "Something is still being transcribed" }) : null,
+    el("span", { class: "day-chev", "aria-hidden": "true" }, icon("next")));
+  const sec = el("section", { class: "day-group" + (folded ? " folded" : "") }, el("h2", { class: "day" }, head), body);
+  return sec;
+}
+let SUBJ_FILTER = sessionStorage.getItem("lecternFilter") || "", FILTER_FOLD = {};
+function continueCard(jobs) {
+  if (searchQ.length >= 2 || R.state !== "idle") return null;
+  const pos = positions(), done = jobs.filter((j) => j.status === "done");
+  let j = null, t = 0;
+  const listened = done.filter((x) => pos[x.id] && pos[x.id].t > 5 && !x.audio_deleted && (!x.duration_s || pos[x.id].t < x.duration_s - 10) && Date.now() - pos[x.id].at < 14 * 864e5)
+    .sort((a, b) => pos[b.id].at - pos[a.id].at);
+  if (listened.length) { j = listened[0]; t = pos[j.id].t; }
+  else {
+    const recent = done.sort((a, b) => b.created - a.created)[0];
+    if (recent && Date.now() / 1000 - recent.created < 3 * 86400) j = recent;
+  }
+  if (!j) return null;
+  const T = j.duration_s || 0, f = T ? Math.min(1, t / T) : 0;
+  const bar = el("div", { class: "cont-bar", "aria-hidden": "true" }, el("span"));
+  bar.firstChild.style.width = `${(f * 100).toFixed(1)}%`;
+  const canPlay = !j.audio_deleted;
+  const copyBtn = !j.has_notes ? el("button", { class: "btn soft sm", type: "button", onclick: () => copyLater(api(`/jobs/${j.id}/result`).then((md) => NOTES_PROMPT + md), "Copied with the instructions. Paste it into your notes assistant.") }, "Copy for notes") : null;
+  return tint(el("section", { class: "cont", "aria-label": t ? "Continue listening" : "Latest lecture" },
+    el("p", { class: "cont-k" }, t ? "Continue listening" : "Latest lecture"),
+    el("a", { class: "cont-main", href: `#/j/${j.id}` },
+      el("p", { class: "cont-t" }, titleOf(j)),
+      el("p", { class: "meta" }, j.subject ? tint(el("span", { class: "subj-tag" }, j.subject), j.subject) : null,
+        [j.subject ? "" : null, shortDate(j.date), dur(T)].filter((x) => x !== null).join("  \u00b7  "))),
+    t ? el("div", { class: "cont-prog" }, el("span", { class: "p-t" }, hms(t)), bar, el("span", { class: "p-t" }, hms(T))) : null,
+    el("div", { class: "cont-actions" },
+      canPlay ? el("button", { class: "knob play sm-play", type: "button", "aria-label": t ? `Resume at ${hms(t)}` : "Play", onclick: () => { RESUME = { id: j.id, play: true }; location.hash = `#/j/${j.id}`; } }, icon("play", "fill")) : null,
+      canPlay ? el("span", { class: "cont-l" }, t ? `Resume ${hms(t)}` : "Play") : el("a", { class: "btn soft sm", href: `#/j/${j.id}` }, "Open"),
+      copyBtn)), j.subject);
+}
+function filterRow(jobs) {
+  const names = [...new Set(jobs.map((j) => j.subject).filter(Boolean))];
+  if (!names.length || searchQ.length >= 2) return null;
+  if (SUBJ_FILTER && !names.includes(SUBJ_FILTER)) SUBJ_FILTER = "";
+  const set = (n) => { SUBJ_FILTER = n; FILTER_FOLD = {}; sessionStorage.setItem("lecternFilter", n); refreshList(); };
+  return el("div", { class: "filters", role: "toolbar", "aria-label": "Show lectures of a subject" },
+    el("button", { type: "button", class: "fchip" + (SUBJ_FILTER ? "" : " on"), "aria-pressed": String(!SUBJ_FILTER), onclick: () => set("") }, "All"),
+    names.map((n) => tint(el("button", { type: "button", class: "fchip" + (SUBJ_FILTER === n ? " on" : ""), "aria-pressed": String(SUBJ_FILTER === n), onclick: () => set(SUBJ_FILTER === n ? "" : n) },
+      el("span", { class: "dot" }), n), n)));
+}
+async function copyLater(textPromise, msg) {  // Safari only allows copying inside the tap, so hand it a promise
+  try {
+    if (window.ClipboardItem && navigator.clipboard?.write) {
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": textPromise.then((t) => new Blob([t], { type: "text/plain" })) })]);
+    } else await navigator.clipboard.writeText(await textPromise);
+    toast(msg);
+  } catch { toast("Copying failed. Open the lecture and use Copy there."); }
 }
 async function refreshList() {
   if (!listBox || !listBox.isConnected) return stopPoll();
@@ -608,14 +915,22 @@ async function refreshList() {
       el("button", { class: "btn quiet sm", onclick: async () => { if (confirm("Discard this recording? This can't be undone.")) { await DB.del(r.id); refreshList(); } } }, "Discard")));
   }
   if (!data.jobs.length) kids.push(el("p", { class: "empty" }, "Transcripts will show up here. Tap the record button, or add a file from the menu."));
-  let day = null;
+  const oldStrip = listBox.querySelector(".filters"), stripX = oldStrip ? oldStrip.scrollLeft : 0;
+  const strip = filterRow(data.jobs);  // runs first: it clears a filter whose subject no longer exists
+  const cont = continueCard(data.jobs.filter((j) => !SUBJ_FILTER || j.subject === SUBJ_FILTER));
+  if (cont) kids.unshift(cont);
+  if (strip) kids.push(strip);
   const sorted = data.jobs.filter((j) => !(R.state !== "idle" && j.id === LV.jobId))  // the running recording has its own card above
+    .filter((j) => !SUBJ_FILTER || j.subject === SUBJ_FILTER)
     .sort((x, y) => (y.date || "").localeCompare(x.date || "") || y.created - x.created);
+  const groups = [];
   for (const j of sorted) {
-    if (j.date !== day) { day = j.date; kids.push(el("h2", { class: "day" }, dayLabel(day))); }
-    kids.push(jobCard(j));
+    if (!groups.length || groups[groups.length - 1].day !== j.date) groups.push({ day: j.date, jobs: [] });
+    groups[groups.length - 1].jobs.push(j);
   }
+  for (const g of groups) kids.push(dayGroup(g.day, g.jobs));
   listBox.replaceChildren(...kids);
+  const ns = listBox.querySelector(".filters"); if (ns) ns.scrollLeft = stripX;  // the 5 s refresh keeps your place in the strip
 }
 
 // ---------- search ----------
@@ -761,7 +1076,22 @@ async function viewSubject(name) {
         } }, "Remove"))) : el("p", { class: "hint" }, "Add the lecture slides as a PDF and your Mac turns them into terms for better transcripts."),
       d.pending ? el("p", { class: "hint" }, "Your Mac is reading the slides\u2026") : null,
       el("label", { class: "btn soft wide", for: "slides-file" }, "Add slides (PDF)"), pick);
-    render(bar(name, null, "#/subjects"), el("div", { class: "split" },
+    const menu = moreBtn("Subject options", () => [
+      { label: "Rename subject", icon: "pencil", run: () => formSheet("Rename subject", [{ name: "name", label: "Name", value: name, maxlength: 40 }], "Rename", async (v) => {
+        if (!v.name) throw new Error("The name can't be empty.");
+        const r = await api(`/subjects/${enc}`, { method: "POST", headers: jsonH, body: JSON.stringify({ rename: v.name }) });
+        if (localStorage.getItem("lecternLastSubject") === name) localStorage.setItem("lecternLastSubject", r.name);
+        toast(`Renamed to ${r.name}`); location.replace(`#/subject/${encodeURIComponent(r.name)}`);
+      }) },
+      { label: "Delete subject", icon: "trash", danger: true, run: async () => {
+        if (!confirm(`Delete the subject "${name}" with its terms and slides? Its ${jobs.length} lecture${jobs.length === 1 ? "" : "s"} stay, without a subject.`)) return;
+        try {
+          await api(`/subjects/${enc}`, { method: "DELETE" });
+          if (localStorage.getItem("lecternLastSubject") === name) localStorage.removeItem("lecternLastSubject");
+          toast("Subject deleted."); location.hash = "#/subjects";
+        } catch (e) { toast(e.message); }
+      } }]);
+    render(bar(name, menu, "#/subjects"), el("div", { class: "split" },
       el("div", { class: "col-side" },
         el("h2", { class: "day" }, `Terms${d.terms.length ? " \u00b7 " + d.terms.length : ""}`), terms,
         el("h2", { class: "day" }, "Slides"), slides),
@@ -989,6 +1319,7 @@ async function viewName(id) {
     el("button", { class: "btn key wide", type: "submit" }, "Save"));
   render(bar("Name this recording"),
     el("p", { class: "meta" }, "The full transcript is already being made. These details just make it easier to find."), form,
+    el("button", { class: "btn soft wide", type: "button", onclick: async () => { try { continueRec(await api(`/jobs/${id}`)); } catch (e) { toast(e.message); } } }, "Continue recording"),
     el("a", { class: "btn quiet wide", href: `#/j/${id}` }, "Skip"));
 }
 
@@ -1026,8 +1357,35 @@ async function viewJob(id, tab = "transcript") {
   }
 }
 function facts(j) {
-  return el("p", { class: "meta" }, [j.subject, shortDate(j.date), timeOf(j), dur(j.duration_s), j.source === "call" ? "online call" : null]
-    .filter(Boolean).join("  \u00b7  "));
+  const chip = tint(el("button", { class: "subj-chip" + (j.subject ? "" : " empty"), type: "button", "aria-label": j.subject ? `Subject: ${j.subject}. Change` : "Add to a subject",
+    onclick: () => pickSubject(j.subject, async (name) => {
+      try { const n = await api(`/jobs/${j.id}/meta`, { method: "POST", headers: jsonH, body: JSON.stringify({ subject: name }) }); Object.assign(j, n); toast(name ? `Moved to ${name}` : "Subject removed"); route(); }
+      catch (e) { toast(e.message); }
+    }) }, j.subject ? el("span", { class: "dot" }) : icon("plus", "sm"), j.subject || "Add to a subject"), j.subject);
+  return el("div", { class: "facts" }, chip,
+    el("p", { class: "meta" }, [shortDate(j.date), timeOf(j), dur(j.duration_s), j.source === "call" ? "online call" : null].filter(Boolean).join("  \u00b7  ")));
+}
+// Choosing a subject: existing ones as keys in their colours, a field for a new one, or none.
+async function pickSubject(current, onPick, opts = {}) {
+  let subs = [];
+  try { subs = (await api("/subjects")).subjects.map((x) => x.name); } catch { /* offline: only a new name can be typed */ }
+  const close = () => scrim.remove();
+  const choose = (name) => { close(); if (opts.always || (name || "") !== (current || "")) onPick(name); };
+  const input = el("input", { type: "text", placeholder: "New subject, e.g. Statistics", maxlength: "40", "aria-label": "New subject", enterkeyhint: "done" });
+  const keys = el("div", { class: "subj-keys" }, subs.map((n) => tint(el("button", { type: "button", class: "subj-key" + (n === current ? " on" : ""), "aria-pressed": String(n === current), onclick: () => choose(n) },
+    el("span", { class: "subj-key-l", "aria-hidden": "true" }, n.slice(0, 1).toUpperCase()), el("span", { class: "subj-key-n" }, n)), n)));
+  const sheet = el("form", { class: "sheet", role: "dialog", "aria-label": "Choose a subject", onsubmit: (e) => { e.preventDefault(); const n = input.value.trim(); if (n) { localStorage.setItem("lecternLastSubject", n); choose(n); } } },
+    el("p", { class: "sheet-t" }, opts.title || "Subject"),
+    opts.hint ? el("p", { class: "hint" }, opts.hint) : null,
+    subs.length ? keys : el("p", { class: "hint" }, "No subjects yet. Type the first one below."),
+    el("div", { class: "addrow inset" }, input, el("button", { class: "add-btn", type: "submit", "aria-label": "Add subject" }, icon("plus"))),
+    el("div", { class: "actions" },
+      el("button", { class: "btn soft", type: "button", onclick: close }, "Cancel"),
+      current || opts.always ? el("button", { class: "btn quiet", type: "button", onclick: () => choose("") }, opts.noneLabel || "No subject") : el("span")));
+  const scrim = el("div", { class: "sheet-scrim", onclick: (e) => { if (e.target === scrim) close(); } }, sheet);
+  scrim.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  document.body.append(scrim);
+  (sheet.querySelector(".subj-key.on") || sheet.querySelector(".subj-key") || input).focus({ preventScroll: true });
 }
 function drawWaiting(j) {
   const parts = [bar(titleOf(j), trashBtn(j)), facts(j)];
@@ -1042,12 +1400,16 @@ function drawWaiting(j) {
       : j.status === "queued" ? "Waiting for your Mac. If it's awake, it starts right away; if it's asleep, it starts when you open it."
       : j.live ? "The recording is either still running or was interrupted. The rest is sent from your phone when you open the app."
       : `Sent ${Math.floor((100 * j.received) / j.size)}%. The upload didn't finish; add the same file again and it resumes.`;
-    parts.push(el("div", { class: "waiting" }, el("span", { class: "st " + j.status }, STATUS[j.status]), el("p", {}, text)));
+    parts.push(el("div", { class: "waiting" }, statusChip(j, STATUS[j.status]), el("p", {}, text)));
+    if (canContinue(j) && j.live) parts.push(el("button", { class: "btn soft wide", type: "button", onclick: () => continueRec(j) }, "Continue recording"));
   }
   render(...parts);
 }
+let TAB_SEEN = { id: null, tab: null };
 function tabsFor(j, md, notes, tab) {
-  return el("div", { class: "tabs", role: "tablist" },
+  const moved = TAB_SEEN.id === j.id && TAB_SEEN.tab !== tab;  // the pill slides only when you switch, not on arrival
+  TAB_SEEN = { id: j.id, tab };
+  return el("div", { class: "tabs slide" + (moved ? " moved" : ""), role: "tablist", "data-sel": tab },
     el("button", { role: "tab", "aria-selected": String(tab === "transcript"), onclick: () => drawDone(j, md, notes, "transcript") }, "Transcript"),
     el("button", { role: "tab", "aria-selected": String(tab === "notes"), onclick: () => drawDone(j, md, notes, "notes") },
       "Notes", notes ? el("span", { class: "has", "aria-label": "saved" }) : null));
@@ -1068,9 +1430,24 @@ function timeline(j) {  // the whole lecture as a bar: marks as flags, tap anywh
 }
 function marksStrip(j) {
   if (!j.marks || !j.marks.length) return null;
-  return el("div", { class: "chips", "aria-label": "Marked moments", style: null }, j.marks.map((t) => el("button", { class: "chip mark", onclick: () => seekTo(t) }, icon("flag", "sm"), hms(t))));
+  return el("div", { class: "chips", "aria-label": "Marked moments" }, j.marks.map((t) => el("span", { class: "chip mark split-chip" },
+    el("button", { type: "button", class: "mk-go", "aria-label": `Go to ${hms(t)}`, onclick: () => seekTo(t) }, icon("flag", "sm"), hms(t)),
+    el("button", { type: "button", class: "mk-x", "aria-label": `Remove mark ${hms(t)}`, onclick: async () => {
+      try { const n = await api(`/jobs/${j.id}/marks`, { method: "POST", headers: jsonH, body: JSON.stringify({ remove: [t] }) }); j.marks = n.marks; toast(`Mark ${hms(t)} removed`); route(); }
+      catch (e) { toast(e.message); }
+    } }, "\u00d7"))));
 }
 // ---------- playback ----------
+// Where you stopped listening, per lecture (kept on this device only).
+const POS_KEY = "lecternPos";
+function positions() { try { return JSON.parse(localStorage.getItem(POS_KEY) || "{}"); } catch { return {}; } }
+function savePos(id, t) {
+  const p = positions();
+  p[id] = { t: Math.round(t), at: Date.now() };
+  const keep = Object.entries(p).sort((a, b) => b[1].at - a[1].at).slice(0, 60);
+  localStorage.setItem(POS_KEY, JSON.stringify(Object.fromEntries(keep)));
+}
+let RESUME = null;  // { id, play } set by the home card
 let PLAYER = null;  // { audio, jobId, ui }
 function seekTo(t, play = false) {
   scrollToT(t);
@@ -1099,31 +1476,67 @@ function player(j) {
   };
   audio.addEventListener("play", sync);
   audio.addEventListener("pause", sync);
-  audio.addEventListener("loadedmetadata", () => { end.textContent = hms(total()); });
+  audio.addEventListener("loadedmetadata", () => {
+    end.textContent = hms(total());
+    const saved = positions()[j.id], T = total();
+    if (saved && saved.t > 5 && (!T || saved.t < T - 5) && audio.currentTime < 1) audio.currentTime = saved.t;  // open where you left off
+    if (RESUME && RESUME.id === j.id) { const go = RESUME.play; RESUME = null; if (go) audio.play().catch(() => toast("Tap play to continue.")); }
+  });
+  let lastSave = 0;
+  const keepPos = () => { if (audio.currentTime > 1) savePos(j.id, audio.currentTime); };
+  audio.addEventListener("pause", keepPos);
+  audio.addEventListener("timeupdate", () => { const now = Date.now(); if (now - lastSave > 5000 && !audio.paused) { lastSave = now; keepPos(); } });
   let lastRow = null;
   audio.addEventListener("timeupdate", () => {
     const t = audio.currentTime, T = total();
     cur.textContent = hms(t);
     if (!dragging && T) range.value = String(Math.round((1000 * t) / T));
-    range.style.setProperty("--p", `${T ? (100 * t) / T : 0}%`);
+    box.style.setProperty("--p", `${T ? (100 * t) / T : 0}%`);
+    box.style.setProperty("--pn", T ? (t / T).toFixed(4) : "0");
     const rows = [...document.querySelectorAll(".min[data-t]")].filter((r) => +r.dataset.t <= t);
     const row = rows[rows.length - 1] || null;
     if (row !== lastRow) { lastRow?.classList.remove("now"); row?.classList.add("now"); lastRow = row; }
   });
   audio.addEventListener("error", () => { box.replaceChildren(el("p", { class: "hint player-note" }, "This recording can't be played here.")); });
-  range.addEventListener("input", () => { dragging = true; const t = (+range.value / 1000) * total(); cur.textContent = hms(t); range.style.setProperty("--p", `${range.value / 10}%`); });
+  range.addEventListener("input", () => { dragging = true; const t = (+range.value / 1000) * total(); cur.textContent = hms(t); box.style.setProperty("--p", `${range.value / 10}%`); box.style.setProperty("--pn", String(range.value / 1000)); });
   range.addEventListener("change", () => { dragging = false; audio.currentTime = (+range.value / 1000) * total(); });
   const del = el("button", { class: "btn quiet sm", type: "button", onclick: async () => {
     if (!confirm("Delete the recording of this lecture? The transcript and notes stay. This can't be undone.")) return;
     try { audio.pause(); await api(`/jobs/${j.id}/audio`, { method: "DELETE" }); j.audio_deleted = true; box.replaceWith(player(j)); toast("Recording deleted."); } catch (e) { toast(e.message); }
   } }, "Delete recording");
+  const track = el("div", { class: "p-track" }, cur, range, end);
+  api(`/jobs/${j.id}/peaks`).then((d) => {
+    const pk = d && d.peaks;
+    if (!pk || !pk.length) return;
+    const n = 96, bars = [];  // fewer, wider bars read better than 600 hairlines
+    for (let i = 0; i < n; i++) {
+      const a = Math.floor((i * pk.length) / n), b = Math.max(a + 1, Math.floor(((i + 1) * pk.length) / n));
+      bars.push(Math.max(...pk.slice(a, b)) / 255);
+    }
+    const draw = (cls) => {
+      const svg = SVG("svg", { class: "wave-svg " + cls, viewBox: `0 0 ${n * 4} 40`, preserveAspectRatio: "none", "aria-hidden": "true" });
+      bars.forEach((v, i) => { const h = Math.max(2, v * 36); svg.append(SVG("rect", { x: i * 4 + 0.6, y: 20 - h / 2, width: 2.6, height: h, rx: 1.3 })); });
+      return svg;
+    };
+    const wave = el("div", { class: "wave" }, draw("base"), el("div", { class: "wave-played" }, draw("lit")));
+    const T = j.duration_s || 0;
+    if (T) for (const t of j.marks || []) {  // marks sit on the waveform itself, so the separate timeline isn't needed
+      const m = el("span", { class: "wave-mark" });
+      m.style.left = `calc(8px + (100% - 16px) * ${Math.min(1, t / T).toFixed(4)})`;
+      wave.append(m);
+    }
+    document.querySelector(".timeline")?.remove();
+    range.before(wave);
+    track.classList.add("has-wave");
+    wave.append(range);  // the (invisible) range stays on top: dragging, tapping and the keyboard still work
+  }).catch(() => {});
   const box = el("section", { class: "player", "aria-label": "Playback" }, audio,
     el("div", { class: "p-row" },
       el("button", { class: "knob sm", type: "button", "aria-label": "Back 15 seconds", onclick: () => skip(-15) }, icon("back15")),
       playBtn,
       el("button", { class: "knob sm", type: "button", "aria-label": "Forward 15 seconds", onclick: () => skip(15) }, icon("fwd15"))),
-    el("div", { class: "p-track" }, cur, range, end),
-    el("div", { class: "p-foot" }, speed, del));
+    track,
+    el("div", { class: "p-foot" }, speed));
   PLAYER = { audio, jobId: j.id };
   return box;
 }
@@ -1154,7 +1567,7 @@ function drawDone(j, md, notes, tab) {
         el("button", { class: "btn soft", onclick: () => editNotes(j, md, notes) }, "Edit"))];
   const text = tab === "transcript" ? transcript(md, j.marks || []) : el("article", { class: "reading notes" }, renderNotes(notes));
   const keep = PLAYER && PLAYER.jobId === j.id && PLAYER.audio.isConnected ? PLAYER.audio.closest(".player") : null;  // switching tabs keeps playing
-  render(bar(titleOf(j), trashBtn(j)), facts(j),
+  render(bar(titleOf(j), trashBtn(j, md, notes)), facts(j),
     j.polish === "working" ? el("p", { class: "hint" }, "Polishing grammar and spelling. The text updates when it's done.") : null,
     el("div", { class: "split reader" }, el("div", { class: "col-side" }, keep || player(j), tabsFor(j, md, notes, tab), ...tools), el("div", { class: "col-main" }, text)));
   applyFind();
@@ -1189,9 +1602,18 @@ async function viewCorrections() {
       const { rules } = await api("/corrections");
       list.replaceChildren(...(rules.length ? [el("div", { class: "panel" }, rules.slice().reverse().map((r) => el("div", { class: "row" },
         el("span", {}, el("span", { class: "subj-meta" }, r.wrong), "  \u2192  ", r.right),
+        el("span", { class: "row-btns" },
+        el("button", { class: "chip", "aria-label": `Edit ${r.wrong}`, onclick: () => formSheet("Edit correction", [
+          { name: "wrong", label: "When the transcript says", value: r.wrong, maxlength: 60 },
+          { name: "right", label: "Write instead", value: r.right, maxlength: 80 }], "Save", async (v) => {
+          if (!v.wrong || !v.right) throw new Error("Fill in both words.");
+          if (v.wrong.toLowerCase() !== r.wrong.toLowerCase()) await api("/corrections", { method: "POST", headers: jsonH, body: JSON.stringify({ remove: r.wrong }) });
+          await api("/corrections", { method: "POST", headers: jsonH, body: JSON.stringify({ add: { wrong: v.wrong, right: v.right } }) });
+          load();
+        }) }, "Edit"),
         el("button", { class: "chip", "aria-label": `Remove ${r.wrong}`, onclick: async () => {
           try { await api("/corrections", { method: "POST", headers: jsonH, body: JSON.stringify({ remove: r.wrong }) }); load(); } catch (e) { toast(e.message); }
-        } }, "Remove"))))] : [el("p", { class: "empty" }, "No corrections yet. Tap a word in any transcript to fix it.")]));
+        } }, "Remove")))))] : [el("p", { class: "empty" }, "No corrections yet. Tap a word in any transcript to fix it.")]));
     } catch (e) { list.replaceChildren(offlineNote(e)); }
   }
   load();
@@ -1310,7 +1732,7 @@ function editNotes(j, md, notes) {
       if (text) drawDone(j, md, text, "notes"); else drawDone(j, md, "", "transcript");
     } catch (e) { toast(e.message); save.disabled = false; }
   } }, "Save notes");
-  render(bar(titleOf(j), trashBtn(j)), facts(j), tabsFor(j, md, notes, "notes"),
+  render(bar(titleOf(j), trashBtn(j, md, notes)), facts(j), tabsFor(j, md, notes, "notes"),
     el("label", { class: "notes-edit" }, el("span", { class: "lab" }, notes ? "Edit notes" : "Notes from your assistant"), ta), save,
     notes ? null : el("p", { class: "hint gap" }, "On the Transcript tab tap Copy for notes assistant, paste it into your assistant, and copy the result back here."));
 }

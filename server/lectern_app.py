@@ -122,12 +122,30 @@ def _all() -> list[dict]:
 
 
 def _audio(m: dict) -> Path:
+    """The part being recorded or the only part (earlier parts of a resumed recording are _part_file)."""
     return _dir(m["id"]) / f"audio.{m['ext']}"
+
+
+def _part_file(m: dict, k: int) -> Path:
+    return _dir(m["id"]) / f"audio.p{k}.{m['parts'][k]['ext']}"
+
+
+def _close_part(m: dict) -> None:
+    """Ends the part being recorded. An empty part after a resume is dropped and the previous part becomes current."""
+    if not m["received"] and m.get("parts"):
+        last = m["parts"].pop()
+        k = len(m["parts"])
+        src = _dir(m["id"]) / f"audio.p{k}.{last['ext']}"
+        _audio(m).unlink(missing_ok=True)
+        m.update(ext=last["ext"], received=last["size"], part_start_s=last.get("start_s", 0))
+        src.replace(_audio(m))
+    m["size"] = m["received"]
 
 
 def _public(m: dict) -> dict:
     keep = ("id", "title", "subject", "date", "source", "filename", "size", "received", "status", "phase", "phase_text",
-            "error", "created", "updated", "started_at", "done_at", "duration_s", "took_s", "model", "audio_deleted", "live", "polish", "marks")
+            "error", "created", "updated", "started_at", "done_at", "duration_s", "took_s", "model", "audio_deleted", "live", "polish", "marks", "edited",
+            "parts", "part_start_s")
     return {k: m.get(k) for k in keep} | {"has_result": (_dir(m["id"]) / "transcript.md").exists(),
                                           "has_notes": (_dir(m["id"]) / "notes.md").exists()}
 
@@ -150,6 +168,12 @@ def _cleanup() -> None:
             with _joblock(m["id"]):  # re-check under the lock: the upload may have resumed meanwhile
                 cur = _load(m["id"])
                 if cur and cur["status"] == "uploading" and now - cur.get("updated", cur["created"]) > STALE_UPLOAD_S:
+                    if cur.get("parts") or (_dir(m["id"]) / "transcript.md").exists():  # a resumed lecture: close it, keep it
+                        _close_part(cur)
+                        cur.update(status="queued" if cur["size"] else "done", phase="", phase_text="")
+                        _save(cur)
+                        _notify()
+                        continue
                     shutil.rmtree(_dir(m["id"]), ignore_errors=True)
             with _LOCK:
                 _JOBLOCKS.pop(m["id"], None)
@@ -263,8 +287,8 @@ def _static(h, path: str) -> bool:
     return True
 
 
-def _stream_audio(h, m: dict) -> bool:
-    f = _audio(m)
+def _stream_audio(h, m: dict, f: Path | None = None) -> bool:
+    f = f or _audio(m)
     if not f.exists():
         raise Http(410, "The recording has already been deleted.")
     size = f.stat().st_size
@@ -406,7 +430,7 @@ def _finish(i: str) -> dict:
             raise Http(404, "No such job.")
         if m["status"] == "uploading":
             if m.get("live"):
-                m["size"] = m["received"]
+                _close_part(m)
                 if not m["received"]:
                     raise Http(409, "The recording is empty.")
             if m["received"] != m["size"] or _audio(m).stat().st_size != m["size"]:
@@ -676,6 +700,19 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
             m["edited"] = int(time.time())
             _save(m)
         return _send(h, 200, _public(m))
+    if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/transcript/restore", rest)) and method == "POST":  # undo all edits
+        i = mm.group(1)
+        with _joblock(i):
+            m = one(i)
+            raw = _dir(i) / "transcript.raw.md"
+            if not raw.exists():
+                raise Http(404, "There is no earlier version to go back to.")
+            if m.get("polish") == "working":
+                raise Http(409, "The transcript is being polished right now. Try again in a moment.")
+            _atomic(_dir(i) / "transcript.md", raw.read_bytes())
+            m.pop("edited", None)
+            _save(m)
+        return _send(h, 200, _public(m))
     if rest == "search" and method == "GET":
         return _send(h, 200, {"results": _search(str((q.get("q") or [""])[0])[:100])})
     if rest == "subjects" and method == "GET":
@@ -684,6 +721,49 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
         name = _subj_name(mm.group(1))
         sd = _subj_load().get(name) or {}
         return _send(h, 200, {"name": name, "terms": sd.get("terms", []), "slides": sd.get("slides", []), "pending": len(sd.get("pending", []))})
+    if (mm := re.fullmatch(r"subjects/([^/]+)", rest)) and method == "POST":  # rename; lectures move with it
+        name, b = _subj_name(mm.group(1)), _json_body(h)
+        new = _clean_subject(b.get("rename"))
+        if not new or ".." in new or new.startswith("."):
+            raise Http(400, "Invalid subject name.")
+        if new == name:
+            return _send(h, 200, {"name": new})
+        with _SUBJ_LOCK:
+            d = _subj_load()
+            old = d.pop(name, None)
+            if old:
+                tgt = d.setdefault(new, {"terms": [], "slides": [], "pending": []})
+                tgt["terms"] = (tgt.get("terms", []) + [t for t in old.get("terms", []) if t not in tgt.get("terms", [])])[:MAX_TERMS]
+                tgt["slides"] = tgt.get("slides", []) + old.get("slides", [])
+                tgt["pending"] = tgt.get("pending", []) + old.get("pending", [])
+                src, dst = _slides_dir(name), _slides_dir(new)
+                if src.exists():
+                    dst.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    for f in src.iterdir():
+                        f.replace(dst / f.name)
+                    shutil.rmtree(src, ignore_errors=True)
+            _subj_save(d)
+        for m in _all():
+            if m.get("subject") == name:
+                with _joblock(m["id"]):
+                    if (cur := _load(m["id"])) and cur.get("subject") == name:
+                        cur["subject"] = new
+                        _save(cur)
+        return _send(h, 200, {"name": new})
+    if (mm := re.fullmatch(r"subjects/([^/]+)", rest)) and method == "DELETE":  # the lectures stay, without a subject
+        name = _subj_name(mm.group(1))
+        with _SUBJ_LOCK:
+            d = _subj_load()
+            if d.pop(name, None) is not None:
+                _subj_save(d)
+            shutil.rmtree(_slides_dir(name), ignore_errors=True)
+        for m in _all():
+            if m.get("subject") == name:
+                with _joblock(m["id"]):
+                    if (cur := _load(m["id"])) and cur.get("subject") == name:
+                        cur["subject"] = ""
+                        _save(cur)
+        return _send(h, 200, {"ok": True})
     if (mm := re.fullmatch(r"subjects/([^/]+)/terms", rest)) and method == "POST":
         name, b = _subj_name(mm.group(1)), _json_body(h)
         with _SUBJ_LOCK:
@@ -736,6 +816,9 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
         with _joblock(mm.group(1)):
             m = one(mm.group(1))
             marks = [float(x) for x in m.get("marks", [])]
+            for t in (b.get("remove") if isinstance(b.get("remove"), list) else []):
+                t = _num(t, -1)
+                marks = [x for x in marks if abs(x - t) > 0.05]
             for t in (b.get("marks") if isinstance(b.get("marks"), list) else []):
                 t = _num(t, -1)
                 if t >= 0 and all(abs(t - x) > 1.0 for x in marks) and len(marks) < 300:
@@ -768,15 +851,53 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
             _save(m)
         _notify()
         return _send(h, 200, _public(m))
+    if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/resume", rest)) and method == "POST":
+        # Continue recording into this lecture: what is there becomes an earlier part, new audio goes to a new part.
+        # Works mid-recording (after an interruption) and for a finished lecture (it is transcribed again in full).
+        b = _json_body(h)
+        ext = str(b.get("ext", "")).lower().strip(".")
+        if ext not in EXT:
+            raise Http(400, f"Unsupported file type .{ext or '?'}.")
+        offset = max(0.0, _num(b.get("offset_s"), 0.0))
+        with _joblock(mm.group(1)):
+            m = one(mm.group(1))
+            if m.get("audio_deleted"):
+                raise Http(409, "The recording of this lecture was deleted, so it can't be continued.")
+            cur = _audio(m)
+            if m["status"] == "uploading" and not m["received"]:  # nothing recorded in this part yet: just reuse it
+                cur.unlink(missing_ok=True)
+            else:
+                if m["status"] == "uploading" and (not cur.exists() or cur.stat().st_size != m["received"]):
+                    raise Http(409, "The earlier part is still uploading.", received=m["received"])
+                if not cur.exists():
+                    raise Http(409, "The recording of this lecture is missing.")
+                parts = m.setdefault("parts", [])
+                if len(parts) >= 50:
+                    raise Http(429, "This lecture has too many parts.")
+                parts.append({"ext": m["ext"], "size": cur.stat().st_size, "start_s": m.get("part_start_s", 0)})
+                cur.replace(_part_file(m, len(parts) - 1))
+            (_dir(m["id"]) / "peaks.json").unlink(missing_ok=True)
+            m.update(ext=ext, received=0, size=0, live=True, live_received=0, live_lease=0, status="uploading", phase="", phase_text="",
+                     error="", polish="", part_start_s=round(offset, 1))
+            _save(m)
+        return _send(h, 200, _public(m))
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/audio", rest)) and method == "DELETE":  # keep the transcript, drop the sound
         with _joblock(mm.group(1)):
             m = one(mm.group(1))
             if m["status"] in ("uploading", "queued", "transcribing"):
                 raise Http(409, "The recording is still needed for the transcript.")
+            for k in range(len(m.get("parts") or [])):
+                _part_file(m, k).unlink(missing_ok=True)
+            m["parts"] = []
             _audio(m).unlink(missing_ok=True)
             m["audio_deleted"] = True
             _save(m)
         return _send(h, 200, _public(m))
+    if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/peaks", rest)) and method == "GET":
+        f = _dir(one(mm.group(1))["id"]) / "peaks.json"
+        if not f.exists():
+            raise Http(404, "No waveform for this lecture.")
+        return _send(h, 200, f.read_bytes())
     if (mm := re.fullmatch(r"jobs/([0-9a-f]{32})/result", rest)) and method == "GET":
         f = _dir(one(mm.group(1))["id"]) / "transcript.md"
         if not f.exists():
@@ -805,6 +926,11 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
                 m["title"] = str(b["title"]).strip()[:80]
             if "subject" in b:
                 m["subject"] = _clean_subject(b["subject"])
+            if "date" in b:
+                d = str(b["date"])
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+                    raise Http(400, "The date must look like 2026-12-14.")
+                m["date"] = d
             if b.get("source") in SOURCES:
                 m["source"] = b["source"]
             _save(m)
@@ -884,7 +1010,30 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
             _subj_save(d)
         return _send(h, 200, {"terms": sd["terms"]})
     if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/audio", rest)) and method == "GET":
-        return _stream_audio(h, one(mm.group(1)))
+        m = one(mm.group(1))
+        part = (q.get("part") or [""])[0]
+        if part != "":
+            if not part.isdigit() or int(part) >= len(m.get("parts") or []):
+                raise Http(404, "No such part.")
+            return _stream_audio(h, m, _part_file(m, int(part)))
+        return _stream_audio(h, m)
+    if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/merged", rest)) and method == "POST":
+        # the Mac joined the parts of a resumed recording into one file, so the app can play it as one
+        data = _raw_body(h, 1024 ** 3)
+        _need_space(len(data))
+        with _joblock(mm.group(1)):
+            m = one(mm.group(1))
+            if m["status"] != "transcribing":
+                raise Http(409, "The job is not being transcribed right now.")
+            old = [_part_file(m, k) for k in range(len(m.get("parts") or []))] + [_audio(m)]
+            tmp = _dir(m["id"]) / "audio.merged.tmp"
+            tmp.write_bytes(data)
+            for f in old:
+                f.unlink(missing_ok=True)
+            m.update(ext="m4a", parts=[], part_start_s=0, size=len(data), received=len(data))
+            tmp.replace(_audio(m))
+            _save(m)
+        return _send(h, 204, b"")
     if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/(progress|result|fail)", rest)) and method == "POST":
         i, action = mm.groups()
         b = _json_body(h) if action in ("progress", "fail") else {}
@@ -910,6 +1059,15 @@ def _route(h, method: str, rest: str, q: dict) -> bool:
                     m["audio_deleted"] = True
             _save(m)
         return _send(h, 200, _public(m))
+    if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/peaks", rest)) and method == "POST":  # loudness outline for the player
+        b = _json_body(h)
+        peaks = b.get("peaks")
+        if not isinstance(peaks, list) or not 10 <= len(peaks) <= 2000 or not all(isinstance(x, int) and 0 <= x <= 255 for x in peaks):
+            raise Http(400, "peaks must be 10-2000 integers 0-255")
+        with _joblock(mm.group(1)):
+            m = one(mm.group(1))
+            _atomic(_dir(m["id"]) / "peaks.json", json.dumps({"peaks": peaks}).encode())
+        return _send(h, 204, b"")
     if (mm := re.fullmatch(r"worker/jobs/([0-9a-f]{32})/polish", rest)) and method == "POST":
         b = _json_body(h)
         with _joblock(mm.group(1)):

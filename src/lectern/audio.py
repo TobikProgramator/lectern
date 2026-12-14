@@ -88,3 +88,29 @@ def energy(audio: np.ndarray) -> tuple[float, float]:
     floor = float(np.percentile(db, 10))
     threshold = max(-46.0, floor + 10.0)
     return float(np.percentile(db, 95)), float((db > threshold).mean())
+
+
+def concat_wavs(srcs: list[Path], dst: Path) -> Path:
+    """Joins 16 kHz mono WAVs (the parts of a resumed recording) into one, in order."""
+    with wave.open(str(dst), "wb") as out:
+        out.setnchannels(1); out.setsampwidth(2); out.setframerate(SR)
+        total = 0
+        for s in srcs:
+            with wave.open(str(s), "rb") as w:
+                assert w.getframerate() == SR and w.getnchannels() == 1, "expected 16 kHz mono"
+                while frames := w.readframes(SR * 60):
+                    total += len(frames)
+                    if total > MAX_WAV_BYTES:
+                        raise SystemExit("The audio is too large.")
+                    out.writeframes(frames)
+    return dst
+
+
+def encode_m4a(src: Path, dst: Path, timeout: int = 1800) -> Path:
+    """A compact AAC file for playback in the app (speech at 48 kbit/s)."""
+    cmd = [ffmpeg_exe(), "-nostdin", "-y", "-loglevel", "error", "-protocol_whitelist", "file", "-i", str(src),
+           "-c:a", "aac", "-b:a", "48k", "-movflags", "+faststart", str(dst)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0 or not dst.exists():
+        raise SystemExit(f"ffmpeg could not encode the merged audio: {r.stderr.strip()[:300]}")
+    return dst
